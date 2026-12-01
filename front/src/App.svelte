@@ -7,13 +7,27 @@
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
   ];
 
+  // The menu service runs on Asia/Seoul calendar dates regardless of the viewer's zone.
+  function seoulToday() {
+    const [y, m, d] = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Seoul',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    })
+      .format(new Date())
+      .split('-')
+      .map(Number);
+    return { year: y, month: m - 1, day: d };
+  }
+
   let menuData = [];
-  let today = new Date();
-  let year = today.getFullYear();
-  let month = today.getMonth();
+  const today = seoulToday();
+  let year = today.year;
+  let month = today.month;
   let daysInMonth = [];
   let showDatePicker = false;
-  let pickerYear = today.getFullYear();
+  let pickerYear = today.year;
   let loading = true;
   let theme = 'light';
 
@@ -67,73 +81,55 @@
     }
   }
 
-  function getMenuForDate(targetYear, targetMonth, targetDay) {
-    const menu = menuData.find((item) => {
-      const itemDate = new Date(item.date);
-      return (
-        itemDate.getFullYear() === targetYear &&
-        itemDate.getMonth() === targetMonth &&
-        itemDate.getDate() === targetDay
-      );
-    });
-    return menu ? menu.menus : [];
+  function isoDate(targetYear, targetMonth, targetDay) {
+    return `${targetYear}-${formatMonth(targetMonth)}-${String(targetDay).padStart(2, '0')}`;
+  }
+
+  function createCell(date, isCurrentMonth) {
+    const targetYear = date.getFullYear();
+    const targetMonth = date.getMonth();
+    const day = date.getDate();
+    const key = isoDate(targetYear, targetMonth, day);
+    const menu = menuData.find((item) => item.date === key);
+    return {
+      key,
+      day,
+      weekday: date.getDay(),
+      isCurrentMonth,
+      isToday: targetYear === today.year && targetMonth === today.month && day === today.day,
+      lunchPlan: menu?.lunchPlan ?? null,
+      isValid: Boolean(menu?.isValid),
+      menus: menu?.menus ?? []
+    };
   }
 
   function generateCalendar() {
-    const date = new Date(year, month, 1);
-    const firstDay = date.getDay();
+    const firstDay = new Date(year, month, 1).getDay();
     const daysInCurrentMonth = new Date(year, month + 1, 0).getDate();
-    const daysInPrevMonth = new Date(year, month, 0).getDate();
 
     const cells = [];
-
     for (let i = firstDay; i > 0; i--) {
-      const prevMonthDay = daysInPrevMonth - i + 1;
-      const d = new Date(year, month - 1, prevMonthDay);
-      cells.push({
-        day: prevMonthDay,
-        weekday: d.getDay(),
-        isCurrentMonth: false,
-        menus: getMenuForDate(d.getFullYear(), d.getMonth(), d.getDate())
-      });
+      cells.push(createCell(new Date(year, month, 1 - i), false));
     }
-
     for (let i = 1; i <= daysInCurrentMonth; i++) {
-      const d = new Date(year, month, i);
-      cells.push({
-        day: i,
-        weekday: d.getDay(),
-        isCurrentMonth: true,
-        menus: getMenuForDate(year, month, i)
-      });
+      cells.push(createCell(new Date(year, month, i), true));
     }
-
     const remainingInLastWeek = 7 - (cells.length % 7);
     if (remainingInLastWeek < 7) {
       for (let i = 1; i <= remainingInLastWeek; i++) {
-        const d = new Date(year, month + 1, i);
-        cells.push({
-          day: i,
-          weekday: d.getDay(),
-          isCurrentMonth: false,
-          menus: getMenuForDate(d.getFullYear(), d.getMonth(), d.getDate())
-        });
+        cells.push(createCell(new Date(year, month + 1, i), false));
       }
     }
 
     daysInMonth = cells;
   }
 
-  function isToday(day) {
-    return (
-      day === today.getDate() &&
-      month === today.getMonth() &&
-      year === today.getFullYear()
-    );
-  }
-
-  $: isCurrentMonthView =
-    year === today.getFullYear() && month === today.getMonth();
+  $: isCurrentMonthView = year === today.year && month === today.month;
+  $: agendaDays = daysInMonth.filter(
+    (cell) =>
+      cell.isCurrentMonth &&
+      (cell.isToday || (cell.weekday !== 0 && cell.weekday !== 6) || cell.menus.length > 0)
+  );
 
   function prevMonth() {
     month--;
@@ -154,8 +150,8 @@
   }
 
   function goToday() {
-    year = today.getFullYear();
-    month = today.getMonth();
+    year = today.year;
+    month = today.month;
     generateCalendar();
   }
 
@@ -199,14 +195,28 @@
 
 <svelte:window on:keydown={handleKeydown} />
 
+{#snippet dayContent(cell)}
+  {#if cell.lunchPlan}
+    <p class="lunch-plan">{cell.lunchPlan}</p>
+  {:else if cell.menus.length > 0 && !cell.isValid}
+    <p class="day-note">{cell.menus.join(' · ')}</p>
+  {:else if cell.menus.length > 0}
+    <ul class="menu-list">
+      {#each cell.menus as menuItem}
+        <li>{menuItem}</li>
+      {/each}
+    </ul>
+  {/if}
+{/snippet}
+
 <main>
   <div class="calendar-card">
     <header class="cal-header">
       <div class="title-block">
-        <div class="brand">
-          <span class="brand-emoji">🍱</span>
-          <span class="brand-text">이소도시락 점심 메뉴</span>
-        </div>
+        <h1 class="brand">
+          <span class="brand-emoji" aria-hidden="true">🍱</span>
+          <span class="brand-text">아르고넷 점심 메뉴</span>
+        </h1>
         <button class="month-title" on:click={toggleDatePicker} aria-haspopup="dialog">
           <span class="month-name">{MONTH_LABELS[month]}</span>
           <span class="year-name">{year}</span>
@@ -252,40 +262,64 @@
       </div>
     </header>
 
-    <div class="weekday-row">
-      {#each WEEKDAYS as name, i}
-        <div class="weekday" class:sun={i === 0} class:sat={i === 6}>{name}</div>
-      {/each}
+    <div class="month-view">
+      <div class="weekday-row" aria-hidden="true">
+        {#each WEEKDAYS as name, i}
+          <div class="weekday" class:sun={i === 0} class:sat={i === 6}>{name}</div>
+        {/each}
+      </div>
+
+      <div class="days-grid" class:loading>
+        {#each daysInMonth as cell (cell.key)}
+          <div
+            class="day"
+            class:today={cell.isToday}
+            class:other-month={!cell.isCurrentMonth}
+            class:has-menu={cell.menus.length > 0}
+            class:off-day={cell.menus.length > 0 && !cell.isValid}
+            aria-current={cell.isToday ? 'date' : undefined}
+          >
+            <div class="day-top">
+              <span
+                class="day-number"
+                class:sun={cell.weekday === 0}
+                class:sat={cell.weekday === 6}
+              >{cell.day}</span>
+            </div>
+            {@render dayContent(cell)}
+          </div>
+        {/each}
+      </div>
     </div>
 
-    <div class="days-grid" class:loading>
-      {#each daysInMonth as dayInfo}
-        <div
-          class="day"
-          class:today={dayInfo.isCurrentMonth && isToday(dayInfo.day)}
-          class:other-month={!dayInfo.isCurrentMonth}
-          class:has-menu={dayInfo.menus.length > 0}
+    <ol class="agenda" class:loading aria-label="{year}년 {month + 1}월 점심 메뉴">
+      {#each agendaDays as cell (cell.key)}
+        <li
+          class="agenda-row"
+          class:today={cell.isToday}
+          class:off-day={cell.menus.length > 0 && !cell.isValid}
+          aria-current={cell.isToday ? 'date' : undefined}
         >
-          <div class="day-top">
-            <span
-              class="day-number"
-              class:sun={dayInfo.weekday === 0}
-              class:sat={dayInfo.weekday === 6}
-            >{dayInfo.day}</span>
+          <div class="agenda-date" class:sun={cell.weekday === 0} class:sat={cell.weekday === 6}>
+            <span class="agenda-day">{cell.day}</span>
+            <span class="agenda-weekday">{WEEKDAYS[cell.weekday]}</span>
           </div>
-          {#if dayInfo.menus.length > 0}
-            <ul class="menu-list">
-              {#each dayInfo.menus as menuItem}
-                <li>{menuItem}</li>
-              {/each}
-            </ul>
-          {/if}
-        </div>
+          <div class="agenda-body">
+            {#if cell.isToday}
+              <span class="today-badge">오늘</span>
+            {/if}
+            {#if cell.lunchPlan || cell.menus.length > 0}
+              {@render dayContent(cell)}
+            {:else}
+              <p class="day-empty">메뉴 정보 없음</p>
+            {/if}
+          </div>
+        </li>
       {/each}
-    </div>
+    </ol>
 
     {#if loading}
-      <div class="overlay-hint">메뉴를 불러오는 중…</div>
+      <div class="overlay-hint" role="status">메뉴를 불러오는 중…</div>
     {/if}
   </div>
 </main>
@@ -322,7 +356,7 @@
           <button
             class="month-button"
             class:active={pickerYear === year && monthIndex === month}
-            class:is-today={pickerYear === today.getFullYear() && monthIndex === today.getMonth()}
+            class:is-today={pickerYear === today.year && monthIndex === today.month}
             on:click={() => selectDate(pickerYear, monthIndex)}
           >
             {MONTH_LABELS[monthIndex]}
@@ -364,10 +398,11 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    font-size: 0.9rem;
-    font-weight: 600;
+    margin: 0 0 8px;
+    font-size: 0.95rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
     color: var(--text-muted);
-    margin-bottom: 8px;
   }
 
   .brand-emoji {
@@ -378,6 +413,7 @@
     display: inline-flex;
     align-items: baseline;
     gap: 12px;
+    min-height: 44px;
     background: transparent;
     border: none;
     padding: 4px 6px;
@@ -476,8 +512,8 @@
   }
 
   .nav-button {
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 44px;
     display: grid;
     place-items: center;
     border: none;
@@ -501,7 +537,7 @@
   /* ---------- Weekday row ---------- */
   .weekday-row {
     display: grid;
-    grid-template-columns: repeat(7, 1fr);
+    grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 10px;
     margin-bottom: 10px;
   }
@@ -525,7 +561,7 @@
   /* ---------- Days grid ---------- */
   .days-grid {
     display: grid;
-    grid-template-columns: repeat(7, 1fr);
+    grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 10px;
     transition: opacity 0.2s var(--ease);
   }
@@ -635,6 +671,7 @@
     padding: 3px 6px 3px 16px;
     border-radius: 7px;
     word-break: keep-all;
+    overflow-wrap: anywhere;
   }
 
   .menu-list li::before {
@@ -651,6 +688,152 @@
   .day.today .menu-list li {
     color: var(--text);
     font-weight: 600;
+  }
+
+  /* Wednesday plan replacing the lunchbox menu */
+  .lunch-plan {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--plan-bg);
+    border: 1px solid var(--plan-border);
+    color: var(--plan-text);
+    font-size: 0.95rem;
+    font-weight: 700;
+    line-height: 1.4;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+
+  /* Holiday or other day without a lunchbox */
+  .day-note {
+    margin: 0;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: var(--surface-muted);
+    border: 1px dashed var(--border-strong);
+    color: var(--text-muted);
+    font-size: 0.9rem;
+    font-weight: 600;
+    line-height: 1.4;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+
+  .day.off-day:not(.other-month) {
+    background: var(--surface-muted);
+  }
+
+  /* ---------- Agenda (mobile) ---------- */
+  .agenda {
+    display: none;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    flex-direction: column;
+    gap: 8px;
+    transition: opacity 0.2s var(--ease);
+  }
+
+  .agenda.loading {
+    opacity: 0.4;
+  }
+
+  .agenda-row {
+    display: grid;
+    grid-template-columns: 48px 1fr;
+    gap: 12px;
+    align-items: start;
+    padding: 12px;
+    min-height: 56px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  .agenda-row.off-day {
+    background: var(--surface-muted);
+  }
+
+  .agenda-row.today {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent), var(--shadow-md);
+    background: linear-gradient(180deg, var(--accent-soft), transparent 70%),
+      var(--surface);
+  }
+
+  .agenda-date {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    line-height: 1.1;
+    color: var(--text);
+  }
+
+  .agenda-day {
+    font-size: 1.35rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+
+  .agenda-weekday {
+    margin-top: 2px;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--text-muted);
+  }
+
+  .agenda-date.sun,
+  .agenda-date.sun .agenda-weekday {
+    color: var(--sun);
+  }
+
+  .agenda-date.sat,
+  .agenda-date.sat .agenda-weekday {
+    color: var(--sat);
+  }
+
+  .agenda-row.today .agenda-date {
+    color: var(--accent-strong);
+  }
+
+  .agenda-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .agenda .menu-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px 2px;
+    overflow: visible;
+  }
+
+  .agenda .menu-list li {
+    font-size: 0.92rem;
+    padding: 2px 8px 2px 14px;
+  }
+
+  .agenda .menu-list li::before {
+    left: 4px;
+  }
+
+  .today-badge {
+    align-self: flex-start;
+    padding: 2px 10px;
+    border-radius: 999px;
+    background: var(--accent-strong);
+    color: var(--accent-contrast);
+    font-size: 0.75rem;
+    font-weight: 700;
+  }
+
+  .day-empty {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--text-faint);
   }
 
   /* Loading hint */
@@ -806,44 +989,67 @@
   }
 
   /* ---------- Responsive ---------- */
-  @media (max-width: 720px) {
+  @media (max-width: 960px) {
     .weekday-row,
     .days-grid {
       gap: 6px;
     }
 
     .day {
-      min-height: 96px;
+      min-height: 112px;
       padding: 8px;
       border-radius: var(--radius-sm);
     }
 
     .day-number {
-      min-width: 24px;
-      height: 24px;
-      font-size: 0.82rem;
+      min-width: 26px;
+      height: 26px;
+      font-size: 0.88rem;
     }
 
     .menu-list li {
-      font-size: 0.84rem;
-      padding: 2px 4px 2px 14px;
+      font-size: 0.82rem;
+      line-height: 1.35;
+      padding: 1px 2px 1px 11px;
     }
 
     .menu-list li::before {
-      left: 4px;
+      left: 3px;
+    }
+
+    .lunch-plan,
+    .day-note {
+      padding: 6px;
+      font-size: 0.84rem;
+    }
+  }
+
+  @media (max-width: 820px) {
+    main {
+      padding: 12px;
+    }
+
+    .calendar-card {
+      padding: 16px;
+      border-radius: var(--radius-md);
     }
 
     .cal-header {
       align-items: center;
+      margin-bottom: 16px;
+      gap: 12px;
     }
-  }
 
-  @media (max-width: 480px) {
-    .day {
-      min-height: 82px;
+    .controls {
+      gap: 8px;
     }
-    .menu-list li {
-      font-size: 0.8rem;
+
+    .month-view {
+      display: none;
+    }
+
+    .agenda {
+      display: flex;
     }
   }
 </style>

@@ -11,6 +11,9 @@ import time
 
 
 TRANSIENT_PREFIXES = (".db.json.tmp-", ".metadata.json.tmp-", ".foodbox-writable-check-")
+# The application's flock target. It holds no data and is never snapshotted or
+# replaced, because replacing it would split the single-writer election.
+WRITER_LOCK = ".writer.lock"
 
 
 def safe_filename(name):
@@ -25,7 +28,7 @@ def regular_files(source):
     for entry in entries:
         if not safe_filename(entry.name):
             raise RuntimeError("database directory contains an unsafe filename")
-        if entry.name.startswith(TRANSIENT_PREFIXES):
+        if entry.name == WRITER_LOCK or entry.name.startswith(TRANSIENT_PREFIXES):
             details = entry.stat(follow_symlinks=False)
             if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
                 raise RuntimeError(f"unsafe database entry: {entry.name}")

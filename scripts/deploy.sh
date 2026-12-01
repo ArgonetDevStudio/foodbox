@@ -20,6 +20,16 @@ target_started=false
 starting_stack_stopped=false
 previous_is_go=false
 verified_db_backup=
+cutover_mode=legacy
+starting_app_service=
+target_app_service=app-blue
+locked_snapshot_pid=
+locked_snapshot_output=
+final_db_backup=
+writer_lock="$foodbox_root/db/.writer.lock"
+# Caddy health-checks upstreams every 3 seconds; one full interval lets it see
+# the new standby before the old writer stops.
+readonly CADDY_SETTLE_SECONDS=4
 
 if [[ ! $image_ref =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]]; then
   echo "The image must be an immutable GHCR sha256 digest." >&2
@@ -134,16 +144,213 @@ stop_compose_and_verify() {
   "${compose_command[@]}" stop --timeout 30 && compose_is_stopped "${compose_command[@]}"
 }
 
-exactly_one_writer_is_running() {
+compose_file_uses_slots() {
+  grep -Eq '^  app-blue:( |$)' "$1" && grep -Eq '^  app-green:( |$)' "$1"
+}
+
+app_service_names() {
   local -a compose_command=("$@")
+  local services
+  local service
+  services=$("${compose_command[@]}" config --services) || return 1
+  while IFS= read -r service; do
+    if [[ $service =~ ^app(-blue|-green)?$ ]]; then
+      printf '%s\n' "$service"
+    fi
+  done <<<"$services"
+}
+
+running_app_services() {
+  local -a compose_command=("$@")
+  local services
+  local service
   local containers
   local container
   local running
-  containers=$("${compose_command[@]}" ps --all --quiet app) || return 1
-  [[ $(grep -cve '^$' <<<"$containers") == 1 ]] || return 1
-  container=$(grep -ve '^$' <<<"$containers")
-  running=$(docker inspect --format '{{.State.Running}}' "$container") || return 1
-  [[ $running == true ]]
+  services=$(app_service_names "${compose_command[@]}") || return 1
+  [[ -n $services ]] || return 1
+  while IFS= read -r service; do
+    containers=$("${compose_command[@]}" ps --all --quiet "$service") || return 1
+    while IFS= read -r container; do
+      [[ -n $container ]] || continue
+      running=$(docker inspect --format '{{.State.Running}}' "$container") || return 1
+      if [[ $running == true ]]; then
+        printf '%s\n' "$service"
+      fi
+    done <<<"$containers"
+  done <<<"$services"
+}
+
+service_is_running() {
+  local service=$1
+  shift
+  local running
+  running=$(running_app_services "$@") || return 0
+  [[ $'\n'$running$'\n' == *$'\n'"$service"$'\n'* ]]
+}
+
+exactly_one_writer_is_running() {
+  local running
+  running=$(running_app_services "$@") || return 1
+  [[ -n $running && $running != *$'\n'* ]]
+}
+
+stop_app_services_and_verify() {
+  local -a compose_command=("$@")
+  local services
+  local running
+  local -a app_services=()
+  services=$(app_service_names "${compose_command[@]}") || return 1
+  [[ -n $services ]] || return 1
+  mapfile -t app_services <<<"$services"
+  "${compose_command[@]}" stop --timeout 30 "${app_services[@]}" || return 1
+  running=$(running_app_services "${compose_command[@]}") || return 1
+  [[ -z $running ]]
+}
+
+stop_app_service_and_verify() {
+  local service=$1
+  shift
+  "$@" stop --timeout 30 "$service" && ! service_is_running "$service" "$@"
+}
+
+wait_for_writer_promotion() {
+  local service=$1
+  shift
+  local -a compose_command=("$@")
+  local attempt
+  local logs
+  for ((attempt = 0; attempt < 60; attempt++)); do
+    logs=$("${compose_command[@]}" logs --no-log-prefix "$service" 2>/dev/null) || logs=
+    if [[ $logs == *'"msg":"database writer lock acquired"'* ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "$service did not acquire the database writer lock." >&2
+  return 1
+}
+
+# Caddy stays up across app swaps. Recreating it is left to Compose and only
+# happens when its own service definition changes; the Caddyfile is applied
+# with a graceful reload.
+reconcile_caddy() {
+  local -a compose_command=("$@")
+  local attempt
+  "${compose_command[@]}" up \
+    -d --no-deps --pull never --wait --wait-timeout 60 caddy || return 1
+  for ((attempt = 0; attempt < 10; attempt++)); do
+    if "${compose_command[@]}" exec -T caddy \
+      caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Caddy did not accept the release configuration." >&2
+  return 1
+}
+
+# A writer started at or after 09:00 Asia/Seoul schedules its first Slack
+# notification for the next day, and a writer stopped mid-send loses the
+# message, so the writer never changes hands between 08:55 and 09:05.
+readonly NOTIFICATION_WINDOW_START=$((8 * 3600 + 55 * 60))
+readonly NOTIFICATION_WINDOW_END=$((9 * 3600 + 5 * 60))
+wait_outside_notification_window() {
+  local now
+  local seconds
+  while true; do
+    now=$(date -u +%s) || return 1
+    seconds=$(((now + 9 * 3600) % 86400))
+    if ((seconds < NOTIFICATION_WINDOW_START || seconds >= NOTIFICATION_WINDOW_END)); then
+      return 0
+    fi
+    echo "Waiting $((NOTIFICATION_WINDOW_END - seconds))s until 09:05 Asia/Seoul before the writer changes hands, so the 09:00 Slack notification is not skipped."
+    sleep "$((NOTIFICATION_WINDOW_END - seconds))"
+  done
+}
+
+# Containers of services that the active Compose file no longer defines are
+# removed by name through the Compose file that defined them, and only once
+# every one of them is proven stopped. Compose orphan removal is never used, so
+# a slot the active file still defines is never removed implicitly.
+remove_retired_services() {
+  local -a active_compose=(
+    docker compose --project-directory "$foodbox_root" --env-file "$2" -f "$1"
+  )
+  local -a retired_compose=(
+    docker compose --project-directory "$foodbox_root" --env-file "$4" -f "$3"
+  )
+  local active_services
+  local retired_services
+  local service
+  local containers
+  local container
+  local running
+  local -a retired=()
+  active_services=$("${active_compose[@]}" config --services) || return 1
+  retired_services=$("${retired_compose[@]}" config --services) || return 1
+  while IFS= read -r service; do
+    if [[ -z $service || $'\n'$active_services$'\n' == *$'\n'"$service"$'\n'* ]]; then
+      continue
+    fi
+    containers=$("${retired_compose[@]}" ps --all --quiet "$service") || return 1
+    while IFS= read -r container; do
+      [[ -n $container ]] || continue
+      running=$(docker inspect --format '{{.State.Running}}' "$container") || return 1
+      if [[ $running != false ]]; then
+        echo "Retired service $service still has a running container." >&2
+        return 1
+      fi
+    done <<<"$containers"
+    retired+=("$service")
+  done <<<"$retired_services"
+  if ((${#retired[@]} > 0)); then
+    echo "Removing stopped containers of retired services:" "${retired[@]}"
+    "${retired_compose[@]}" rm --force "${retired[@]}" || return 1
+  fi
+}
+
+# The old writer releases db/.writer.lock when it exits. A blocked flock waiter
+# acquires it before the new standby's next one-second poll, so the snapshot
+# contains every write of the old writer and none of the new one. If the new
+# writer wins instead, the waiter times out and the cutover is recovered.
+start_locked_final_snapshot() {
+  locked_snapshot_output=$(mktemp "$state_dir/snapshot.XXXXXX")
+  # The lock file is opened read-only: root must never create it, because a
+  # root-owned 0600 lock file would keep the app UID from ever taking it.
+  (
+    trap - ERR
+    # shellcheck disable=SC2016
+    exec sudo -n bash -c 'exec 9<"$1" && flock --wait 60 9 && shift && exec "$@"' locked-snapshot \
+      "$writer_lock" python3 "$snapshot_helper" "$foodbox_root/db" "$backup_dir" "$(id -u)" "$(id -g)"
+  ) >"$locked_snapshot_output" &
+  locked_snapshot_pid=$!
+}
+
+writer_lock_is_present() {
+  if [[ -f $writer_lock && ! -L $writer_lock ]]; then
+    return 0
+  fi
+  echo "The database writer lock file is missing; the final snapshot never creates it." >&2
+  return 1
+}
+
+finish_locked_final_snapshot() {
+  local status=0
+  wait "$locked_snapshot_pid" || status=$?
+  locked_snapshot_pid=
+  final_db_backup=$(<"$locked_snapshot_output")
+  rm -f "$locked_snapshot_output"
+  [[ $status == 0 && $final_db_backup == "$backup_dir"/db-* && -f $final_db_backup/manifest.json ]]
+}
+
+cancel_locked_final_snapshot() {
+  if [[ -n $locked_snapshot_pid ]]; then
+    kill "$locked_snapshot_pid" 2>/dev/null || true
+    wait "$locked_snapshot_pid" 2>/dev/null || true
+    locked_snapshot_pid=
+    rm -f "$locked_snapshot_output"
+  fi
 }
 
 exec 9>"$state_dir/deploy.lock"
@@ -230,20 +437,39 @@ restore_file() {
 }
 
 restore_previous_release() {
+  cancel_locked_final_snapshot
   if [[ $target_started == true && -f $deploy_env && -f $compose_file ]]; then
     local failed_compose=(
       docker compose --project-directory "$foodbox_root" --env-file "$deploy_env" -f "$compose_file"
     )
-    if ! stop_compose_and_verify "${failed_compose[@]}"; then
-      echo "The first target-stop attempt was not conclusive; retrying." >&2
-    fi
-    if ! compose_is_stopped "${failed_compose[@]}" && \
-      ! stop_compose_and_verify "${failed_compose[@]}"; then
-      echo "The failed release could not be stopped safely." >&2
-      return 1
+    if [[ $previous_is_go == true ]]; then
+      # Caddy keeps running and holds requests while the app slots swap back.
+      if ! stop_app_services_and_verify "${failed_compose[@]}" && \
+        ! stop_app_services_and_verify "${failed_compose[@]}"; then
+        echo "The failed release could not be stopped safely." >&2
+        return 1
+      fi
+      if ! remove_retired_services "$transaction_dir/docker-compose.yml" "$transaction_dir/deploy.env" \
+        "$compose_file" "$deploy_env"; then
+        echo "Stopped containers of the failed release's services were left in place." >&2
+      fi
+    else
+      if ! stop_compose_and_verify "${failed_compose[@]}"; then
+        echo "The first target-stop attempt was not conclusive; retrying." >&2
+      fi
+      if ! compose_is_stopped "${failed_compose[@]}" && \
+        ! stop_compose_and_verify "${failed_compose[@]}"; then
+        echo "The failed release could not be stopped safely." >&2
+        return 1
+      fi
     fi
   elif [[ $starting_stack_stopped != true ]]; then
-    if ! stop_compose_and_verify "${current_compose[@]}"; then
+    if [[ $previous_is_go == true ]]; then
+      if ! stop_app_services_and_verify "${current_compose[@]}"; then
+        echo "The starting release could not be confirmed stopped; database recovery was not attempted." >&2
+        return 1
+      fi
+    elif ! stop_compose_and_verify "${current_compose[@]}"; then
       echo "The starting release could not be confirmed stopped; database recovery was not attempted." >&2
       return 1
     fi
@@ -286,7 +512,12 @@ restore_previous_release() {
   elif ! ensure_compose_images_available "${recovery_compose[@]}"; then
     recovery_ok=false
   elif ! "${recovery_compose[@]}" up \
-    -d --remove-orphans --force-recreate --pull never --wait --wait-timeout 90; then
+    -d --no-deps --force-recreate --pull never --wait --wait-timeout 90 "$starting_app_service"; then
+    recovery_ok=false
+  elif compose_file_uses_slots "$compose_file" && \
+    ! wait_for_writer_promotion "$starting_app_service" "${recovery_compose[@]}"; then
+    recovery_ok=false
+  elif ! reconcile_caddy "${recovery_compose[@]}"; then
     recovery_ok=false
   elif ! go_release_is_healthy; then
     recovery_ok=false
@@ -305,6 +536,39 @@ restore_previous_release() {
   echo "The previous Go release is running and passed disk, API, health, and UI checks." >&2
 }
 
+# Used while the starting writer still runs and holds db/.writer.lock: the new
+# slot has only ever been a read-only standby, so removing it and restoring the
+# configuration files is the whole recovery.
+abort_before_switch() {
+  cancel_locked_final_snapshot
+  echo "Aborting before the cutover; the starting release kept the database writer lock." >&2
+  local failed_compose=(
+    docker compose --project-directory "$foodbox_root" --env-file "$deploy_env" -f "$compose_file"
+  )
+  if ! "${failed_compose[@]}" rm --stop --force "$target_app_service" && \
+    ! "${failed_compose[@]}" rm --stop --force "$target_app_service"; then
+    echo "The standby target could not be removed." >&2
+    return 1
+  fi
+  if service_is_running "$target_app_service" "${failed_compose[@]}"; then
+    echo "The standby target is still running." >&2
+    return 1
+  fi
+  restore_file "$before_compose" "$transaction_dir/docker-compose.yml" "$compose_file" || return 1
+  restore_file "$before_caddy" "$transaction_dir/Caddyfile" "$caddy_file" || return 1
+  restore_file "$before_env" "$transaction_dir/deploy.env" "$deploy_env" || return 1
+  local recovery_compose=(
+    docker compose --project-directory "$foodbox_root" --env-file "$deploy_env" -f "$compose_file"
+  )
+  if ! "${recovery_compose[@]}" config --quiet || ! reconcile_caddy "${recovery_compose[@]}" || \
+    ! go_release_is_healthy || ! database_is_preserved || ! database_and_api_are_consistent || \
+    ! exactly_one_writer_is_running "${recovery_compose[@]}"; then
+    echo "CRITICAL: the starting release failed verification after the aborted cutover." >&2
+    "${recovery_compose[@]}" ps >&2 || true
+    return 1
+  fi
+  echo "The starting Go release kept serving and passed disk, API, health, and UI checks." >&2
+}
 cleanup_transaction() {
   local failed=false
   rm -f "$transaction_dir/docker-compose.yml" "$transaction_dir/Caddyfile" \
@@ -475,7 +739,18 @@ expected = [{
     "menus": row["menus"] if row["menus"] is not None else [],
     "isValid": row["valid"],
 } for row in reversed(current_rows)]
-if envelope["data"] != expected:
+data = envelope["data"]
+# Releases with the Wednesday lunch plan add lunchPlan to every menu object;
+# older releases omit it. Either shape is accepted, but not a mixture.
+if any(not isinstance(item, dict) for item in data):
+    raise SystemExit(1)
+if len({"lunchPlan" in item for item in data}) > 1:
+    raise SystemExit(1)
+for item in data:
+    plan = item.pop("lunchPlan", None)
+    if plan is not None and (not isinstance(plan, str) or not plan or item.get("isValid") is not True):
+        raise SystemExit(1)
+if data != expected:
     raise SystemExit(1)
 PY
   then
@@ -512,6 +787,14 @@ ensure_compose_images_available() {
 recover_or_exit() {
   local recovery_status
   trap - ERR
+  if [[ $cutover_mode == overlap && $starting_stack_stopped != true ]]; then
+    if abort_before_switch; then
+      echo "Deployment failed before the cutover, and the starting release was verified healthy." >&2
+      finish_transaction_cleanup 10
+    fi
+    echo "Manual intervention is required on the production server." >&2
+    exit 11
+  fi
   if restore_previous_release; then
     echo "Deployment failed, but the previous release was verified healthy." >&2
     finish_transaction_cleanup 10
@@ -531,18 +814,7 @@ handle_unexpected_error() {
   trap - ERR
   echo "Deployment command failed unexpectedly near line $line_number." >&2
   if [[ $release_changed == true ]]; then
-    if restore_previous_release; then
-      echo "The previous release recovered after an unexpected deployment failure." >&2
-      finish_transaction_cleanup 10
-    else
-      local recovery_status=$?
-    fi
-    if [[ $previous_is_go != true && $recovery_status == 2 ]]; then
-      echo "The first Go cutover is safely stopped. Correct the failure and retry deployment." >&2
-      finish_transaction_cleanup 12
-    fi
-    echo "Manual intervention is required on the production server." >&2
-    exit 11
+    recover_or_exit
   fi
   if [[ $starting_stack_stopped == true ]]; then
     echo "The starting stack was stopped before transaction state became recoverable; manual inspection is required." >&2
@@ -587,6 +859,40 @@ if ! docker image inspect "$caddy_image" >/dev/null 2>&1 && ! docker pull "$cadd
   exit 20
 fi
 
+if ! compose_file_uses_slots "$incoming_dir/docker-compose.yml"; then
+  echo "The staged Compose file does not define the app-blue and app-green release slots." >&2
+  exit 20
+fi
+if [[ $previous_is_go == true ]]; then
+  cutover_mode=stop-first
+  if ! starting_running=$(running_app_services "${current_compose[@]}"); then
+    echo "The active application containers could not be inspected; the release was not changed." >&2
+    exit 20
+  fi
+  if compose_file_uses_slots "$compose_file"; then
+    starting_app_service=app-blue
+    if [[ $starting_running == app-blue || $starting_running == app-green ]]; then
+      starting_app_service=$starting_running
+      # The lock file proves the running slot is a lock-aware writer, so a
+      # standby can start beside it without a second writer.
+      if [[ -f $writer_lock && ! -L $writer_lock ]]; then
+        cutover_mode=overlap
+      fi
+    fi
+    if [[ $starting_app_service == app-blue ]]; then
+      target_app_service=app-green
+    fi
+  else
+    starting_app_service=app
+  fi
+fi
+echo "Cutover mode: $cutover_mode; target slot: $target_app_service."
+if [[ $cutover_mode == overlap ]] && ! docker run --rm --network none --entrypoint /bin/sh \
+  -v "$foodbox_root/db:/data" "$image_ref" -c 'test -w /data'; then
+  echo "The new image cannot write to $foodbox_root/db; the active release was not changed." >&2
+  exit 20
+fi
+
 if ! verified_db_backup=$(snapshot_database "$preflight_backup_dir"); then
   echo "Could not create and verify the pre-stop database snapshot; the active release was not changed." >&2
   exit 20
@@ -612,28 +918,44 @@ if [[ $previous_is_go == true ]]; then
   mv -T "$next_state" "$releases_dir/$rollback_generation"
 fi
 
-if [[ $before_compose == true ]]; then
-  if [[ $before_env == true ]]; then
-    starting_compose=(
-      docker compose --project-directory "$foodbox_root" --env-file "$deploy_env" -f "$compose_file"
-    )
+if [[ $before_env == true ]]; then
+  starting_compose=(
+    docker compose --project-directory "$foodbox_root" --env-file "$deploy_env" -f "$compose_file"
+  )
+else
+  starting_compose=(
+    docker compose --project-directory "$foodbox_root" --env-file "$foodbox_root/.env" -f "$compose_file"
+  )
+fi
+
+if [[ $cutover_mode != overlap ]] && ! wait_outside_notification_window; then
+  echo "The notification window could not be checked; the active release was not changed." >&2
+  exit 20
+fi
+
+preserve_transaction=true
+if [[ $cutover_mode != overlap ]]; then
+  if [[ $cutover_mode == stop-first ]]; then
+    echo "Stopping the current app writer before starting the new writer; Caddy keeps holding requests."
+    if ! stop_app_services_and_verify "${starting_compose[@]}"; then
+      echo "The first stop attempt did not prove that every starting app container stopped; retrying." >&2
+      if ! stop_app_services_and_verify "${starting_compose[@]}"; then
+        echo "The starting writer could not be confirmed stopped; manual intervention is required." >&2
+        exit 11
+      fi
+    fi
   else
-    starting_compose=(
-      docker compose --project-directory "$foodbox_root" --env-file "$foodbox_root/.env" -f "$compose_file"
-    )
-  fi
-  echo "Stopping the current stack before changing database ownership or starting the new writer."
-  preserve_transaction=true
-  if ! stop_compose_and_verify "${starting_compose[@]}"; then
-    echo "The first stop attempt did not prove that every starting container stopped; retrying." >&2
+    echo "Stopping the current stack before changing database ownership or starting the new writer."
     if ! stop_compose_and_verify "${starting_compose[@]}"; then
-      echo "The starting writer could not be confirmed stopped; manual intervention is required." >&2
-      exit 11
+      echo "The first stop attempt did not prove that every starting container stopped; retrying." >&2
+      if ! stop_compose_and_verify "${starting_compose[@]}"; then
+        echo "The starting writer could not be confirmed stopped; manual intervention is required." >&2
+        exit 11
+      fi
     fi
   fi
   starting_stack_stopped=true
 
-  final_db_backup=
   if ! final_db_backup=$(snapshot_database); then
     echo "The writer is stopped, but the final database snapshot failed; manual intervention is required." >&2
     exit 11
@@ -647,17 +969,19 @@ if [[ $before_compose == true ]]; then
 fi
 release_changed=true
 
-if ! docker run --rm --network none --entrypoint /bin/sh \
-  -v "$foodbox_root/db:/data" "$image_ref" -c 'test -w /data'; then
-  echo "Migrating the database bind mount to the non-root app UID/GID 10001."
-  docker run --rm --network none --user 0 --entrypoint /bin/sh \
-    -v "$foodbox_root/db:/data" "$image_ref" -c 'chown -R 10001:10001 /data'
-fi
+if [[ $cutover_mode != overlap ]]; then
+  if ! docker run --rm --network none --entrypoint /bin/sh \
+    -v "$foodbox_root/db:/data" "$image_ref" -c 'test -w /data'; then
+    echo "Migrating the database bind mount to the non-root app UID/GID 10001."
+    docker run --rm --network none --user 0 --entrypoint /bin/sh \
+      -v "$foodbox_root/db:/data" "$image_ref" -c 'chown -R 10001:10001 /data'
+  fi
 
-if ! docker run --rm --network none --entrypoint /bin/sh \
-  -v "$foodbox_root/db:/data" "$image_ref" -c 'test -w /data'; then
-  echo "The app user still cannot write to $foodbox_root/db after ownership migration." >&2
-  recover_or_exit
+  if ! docker run --rm --network none --entrypoint /bin/sh \
+    -v "$foodbox_root/db:/data" "$image_ref" -c 'test -w /data'; then
+    echo "The app user still cannot write to $foodbox_root/db after ownership migration." >&2
+    recover_or_exit
+  fi
 fi
 
 atomic_install "$incoming_dir/docker-compose.yml" "$compose_file" 600
@@ -682,8 +1006,39 @@ fi
 
 deployment_ok=true
 target_started=true
-if ! "${compose[@]}" up \
-  -d --remove-orphans --force-recreate --pull never --wait --wait-timeout 90; then
+if [[ $cutover_mode == overlap ]]; then
+  echo "Starting $target_app_service as a read-only standby beside $starting_app_service."
+  if ! "${compose[@]}" up \
+    -d --no-deps --force-recreate --pull never --wait --wait-timeout 90 "$target_app_service" || \
+    ! reconcile_caddy "${compose[@]}"; then
+    echo "The standby target did not become ready behind Caddy." >&2
+    recover_or_exit
+  fi
+  sleep "$CADDY_SETTLE_SECONDS"
+  if ! wait_outside_notification_window || ! writer_lock_is_present; then
+    recover_or_exit
+  fi
+  start_locked_final_snapshot
+  sleep 1
+  echo "Stopping $starting_app_service so $target_app_service takes over the database writer lock."
+  if ! stop_app_service_and_verify "$starting_app_service" "${compose[@]}" && \
+    ! stop_app_service_and_verify "$starting_app_service" "${compose[@]}"; then
+    echo "The starting writer could not be confirmed stopped." >&2
+    recover_or_exit
+  fi
+  starting_stack_stopped=true
+  if ! finish_locked_final_snapshot; then
+    echo "The final writer-locked database snapshot failed." >&2
+    recover_or_exit
+  fi
+  verified_db_backup=$final_db_backup
+  echo "Verified final writer-locked database snapshot: $verified_db_backup"
+elif ! reconcile_caddy "${compose[@]}" || ! "${compose[@]}" up \
+  -d --no-deps --force-recreate --pull never --wait --wait-timeout 90 "$target_app_service"; then
+  deployment_ok=false
+fi
+
+if [[ $deployment_ok == true ]] && ! wait_for_writer_promotion "$target_app_service" "${compose[@]}"; then
   deployment_ok=false
 fi
 
@@ -713,6 +1068,16 @@ if [[ $deployment_ok != true ]]; then
   recover_or_exit
 fi
 
+retired_env="$foodbox_root/.env"
+if [[ $before_env == true ]]; then
+  retired_env="$transaction_dir/deploy.env"
+fi
+retired_services_removed=true
+if ! remove_retired_services "$compose_file" "$deploy_env" \
+  "$transaction_dir/docker-compose.yml" "$retired_env"; then
+  retired_services_removed=false
+fi
+
 if [[ -n $rollback_generation ]]; then
   next_pointer=$(mktemp "$state_dir/previous-release.XXXXXX")
   printf '%s\n' "$rollback_generation" >"$next_pointer"
@@ -731,6 +1096,11 @@ fi
 preserve_transaction=false
 if ! cleanup_incoming_bundle; then
   echo "Deployment succeeded, but the operation-owned bundle could not be cleared." >&2
+  exit 11
+fi
+
+if [[ $retired_services_removed != true ]]; then
+  echo "The release is live and verified, but containers of services it no longer defines could not be proven stopped and removed; manual inspection is required." >&2
   exit 11
 fi
 

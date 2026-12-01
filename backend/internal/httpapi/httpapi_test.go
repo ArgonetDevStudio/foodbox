@@ -100,7 +100,7 @@ func TestMenuEndpointsUseLegacyEnvelopeAndAPIDateFormat(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
 	}
-	want := `{"status":200,"error":null,"data":[{"date":"2026-07-25","menus":["a","b","c"],"isValid":true}]}`
+	want := `{"status":200,"error":null,"data":[{"date":"2026-07-25","menus":["a","b","c"],"isValid":true,"lunchPlan":null}]}`
 	assertJSONEqual(t, response.Body.Bytes(), []byte(want))
 }
 
@@ -132,7 +132,7 @@ func TestTodayUsesConfiguredTimezone(t *testing.T) {
 	if received.String() != "2026-07-26" {
 		t.Fatalf("Today date = %s, want 2026-07-26", received.String())
 	}
-	assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"date":"2026-07-26","menus":[],"isValid":false}}`))
+	assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"date":"2026-07-26","menus":[],"isValid":false,"lunchPlan":null}}`))
 }
 
 func TestHealthChecksOnlyServiceReadiness(t *testing.T) {
@@ -265,7 +265,7 @@ func TestManualMenuEndpointValidatesAndSavesOneMenu(t *testing.T) {
 	if !reflect.DeepEqual(receivedMenus, []string{"one", "side", "kimchi"}) {
 		t.Fatalf("menus = %#v, want input order preserved", receivedMenus)
 	}
-	assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"date":"2026-10-01","menus":["one","side","kimchi"],"isValid":true}}`))
+	assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"date":"2026-10-01","menus":["one","side","kimchi"],"isValid":true,"lunchPlan":null}}`))
 }
 
 func TestManualMenuEndpointRejectsInvalidRequestsBeforeSaving(t *testing.T) {

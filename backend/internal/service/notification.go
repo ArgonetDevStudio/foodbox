@@ -3,8 +3,8 @@ package service
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/LooLookProject/foodbox/backend/internal/domain"
 )
@@ -55,10 +55,12 @@ type NotificationResult struct {
 }
 
 type NotificationService struct {
-	menus  MenuProvider
-	sender SlackSender
-	config NotificationConfig
-	now    func() domain.LocalDate
+	menus    MenuProvider
+	sender   SlackSender
+	config   NotificationConfig
+	now      func() domain.LocalDate
+	logger   *slog.Logger
+	isWriter func() bool
 }
 
 type NotificationOption func(*NotificationService)
@@ -67,6 +69,25 @@ func WithNotificationDateClock(now func() domain.LocalDate) NotificationOption {
 	return func(service *NotificationService) {
 		if now != nil {
 			service.now = now
+		}
+	}
+}
+
+// WithNotificationLogger records the outcome of each non-dry-run notification.
+func WithNotificationLogger(logger *slog.Logger) NotificationOption {
+	return func(service *NotificationService) {
+		if logger != nil {
+			service.logger = logger
+		}
+	}
+}
+
+// WithNotificationWriterCheck rejects notifications unless isWriter reports
+// that this instance holds the database writer lock.
+func WithNotificationWriterCheck(isWriter func() bool) NotificationOption {
+	return func(service *NotificationService) {
+		if isWriter != nil {
+			service.isWriter = isWriter
 		}
 	}
 }
@@ -81,10 +102,12 @@ func NewNotificationService(
 		config.IconEmoji = ":bento:"
 	}
 	service := &NotificationService{
-		menus:  menus,
-		sender: sender,
-		config: config,
-		now:    todayInSeoul,
+		menus:    menus,
+		sender:   sender,
+		config:   config,
+		now:      todayInSeoul,
+		logger:   slog.New(slog.DiscardHandler),
+		isWriter: alwaysWriter,
 	}
 	for _, option := range options {
 		option(service)
@@ -98,6 +121,25 @@ func (s *NotificationService) NotifyToday(ctx context.Context) error {
 }
 
 func (s *NotificationService) Notify(ctx context.Context, options NotifyOptions) (NotificationResult, error) {
+	if !s.isWriter() {
+		return NotificationResult{}, ErrReadOnlyStandby
+	}
+	result, err := s.notify(ctx, options)
+	if options.DryRun {
+		return result, err
+	}
+	switch {
+	case err != nil:
+		s.logger.Error("slack notification failed", "error", err)
+	case result.Status == NotificationSent:
+		s.logger.Info("slack notification sent")
+	default:
+		s.logger.Info("slack notification skipped", "reason", string(result.Status))
+	}
+	return result, err
+}
+
+func (s *NotificationService) notify(ctx context.Context, options NotifyOptions) (NotificationResult, error) {
 	today := s.now()
 	if isWeekend(today) {
 		return NotificationResult{Status: NotificationSkippedWeekend}, nil
@@ -116,13 +158,9 @@ func (s *NotificationService) Notify(ctx context.Context, options NotifyOptions)
 
 	messageDate := menu.Date
 	menuItems := menu.Menus
-	if asTime(today).Weekday() == time.Wednesday {
+	if plan, ok := domain.LunchPlan(today, menu.Valid); ok {
 		messageDate = today
-		if isLastWednesday(today) {
-			menuItems = []string{"외식 🍽"}
-		} else {
-			menuItems = []string{"데니스델리 🥗"}
-		}
+		menuItems = []string{plan}
 	}
 
 	message := SlackMessage{
@@ -148,5 +186,5 @@ func createSlackText(date domain.LocalDate, menus []string) string {
 	for i, menu := range menus {
 		bullets[i] = "• " + menu
 	}
-	return fmt.Sprintf("<%s %s> 점심 메뉴\n%s", formatDate(date), koreanWeekday(date), strings.Join(bullets, "\n"))
+	return fmt.Sprintf("<%s %s> 아르고넷 점심 메뉴\n%s", formatDate(date), koreanWeekday(date), strings.Join(bullets, "\n"))
 }

@@ -7,7 +7,13 @@ umask 077
 command_name=${1:-}
 job_id=${2:-}
 foodbox_root=${FOODBOX_ROOT:-"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"}
-jobs_dir="$foodbox_root/.deploy-state/jobs"
+state_dir="$foodbox_root/.deploy-state"
+jobs_dir="$state_dir/jobs"
+
+# Retention runs only after a successful deployment or rollback.
+readonly KEEP_DATABASE_BACKUPS=5
+readonly KEEP_PREFLIGHT_BACKUPS=5
+readonly KEEP_FINISHED_JOBS=10
 
 if [[ ! $foodbox_root =~ ^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+$ ]] || \
   [[ $(realpath -m -- "$foodbox_root") != "$foodbox_root" ]]; then
@@ -79,6 +85,183 @@ cleanup_staged_deploy_dir() {
     "$staged_dir/scripts/db_restore.py" \
     "$staged_dir/scripts/db_validate.py" || return 1
   rmdir "$staged_dir/deploy" "$staged_dir/scripts" "$staged_dir"
+}
+
+remove_oldest_directories() {
+  local directory=$1
+  local pattern=$2
+  local keep=$3
+  local listing
+  local entry
+  local index=0
+  [[ -d $directory && ! -L $directory ]] || return 0
+  listing=$(find "$directory" -mindepth 1 -maxdepth 1 -type d -name "$pattern" -printf '%f\n' |
+    LC_ALL=C sort -r) || return 1
+  while IFS= read -r entry; do
+    [[ -n $entry ]] || continue
+    index=$((index + 1))
+    if ((index > keep)); then
+      rm -rf -- "${directory:?}/$entry" || echo "Retention could not remove $directory/$entry." >&2
+    fi
+  done <<<"$listing"
+}
+
+remove_old_finished_jobs() {
+  local listing
+  local entry
+  local index=0
+  [[ -d $jobs_dir && ! -L $jobs_dir ]] || return 0
+  listing=$(find "$jobs_dir" -mindepth 2 -maxdepth 2 -type f -name status -printf '%T@ %h\n' |
+    LC_ALL=C sort -rn) || return 1
+  while IFS= read -r entry; do
+    entry=${entry#* }
+    [[ -n $entry && $entry != "$job_dir" ]] || continue
+    [[ $(dirname "$entry") == "$jobs_dir" ]] || continue
+    index=$((index + 1))
+    if ((index > KEEP_FINISHED_JOBS)); then
+      rm -rf -- "$entry" || echo "Retention could not remove $entry." >&2
+    fi
+  done <<<"$listing"
+}
+
+remove_unreferenced_releases() {
+  local releases_dir="$state_dir/releases"
+  local pointer
+  local entry
+  [[ -d $releases_dir && -f $state_dir/previous-release ]] || return 0
+  pointer=$(<"$state_dir/previous-release")
+  [[ $pointer =~ ^release-[A-Za-z0-9]+$ && -d $releases_dir/$pointer ]] || return 1
+  for entry in "$releases_dir"/release-*; do
+    [[ -d $entry && ! -L $entry && $(basename "$entry") != "$pointer" ]] || continue
+    rm -rf -- "$entry" || echo "Retention could not remove $entry." >&2
+  done
+}
+
+release_image_reference() {
+  local line
+  [[ -f $1 ]] || return 1
+  line=$(grep -m 1 '^FOODBOX_IMAGE=' "$1") || return 1
+  printf '%s\n' "${line#FOODBOX_IMAGE=}"
+}
+
+compose_caddy_image() {
+  [[ -f $1 ]] || return 1
+  awk '$1 == "image:" && $2 ~ /^caddy:[^@]+@sha256:[a-f0-9]+$/ { print $2; exit }' "$1"
+}
+
+# Digest-only pulls have no tag and look dangling, so `docker image prune`
+# would delete rollback images. Only foodbox and Caddy images are considered,
+# each is removed explicitly by ID, and anything the current release, the
+# previous release, or any container references is kept.
+remove_unreferenced_release_images() {
+  local current_image
+  local previous_image
+  local repository
+  local generation
+  local reference
+  local identifier
+  local output
+  local container
+  local names
+  local name
+  local owned
+  local protected
+  local -a references=()
+  local -A keep=()
+
+  current_image=$(release_image_reference "$foodbox_root/.deploy.env") || return 1
+  [[ $current_image =~ ^(ghcr\.io/[a-z0-9._/-]+)@sha256:[a-f0-9]{64}$ ]] || return 1
+  repository=${BASH_REMATCH[1]}
+  references+=("$current_image")
+  if reference=$(compose_caddy_image "$foodbox_root/docker-compose.yml") && [[ -n $reference ]]; then
+    references+=("$reference")
+  fi
+  if [[ -f $state_dir/previous-release ]]; then
+    generation=$(<"$state_dir/previous-release")
+    [[ $generation =~ ^release-[A-Za-z0-9]+$ ]] || return 1
+    previous_image=$(release_image_reference "$state_dir/releases/$generation/deploy.env") || return 1
+    [[ $previous_image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]] || return 1
+    references+=("$previous_image")
+    if reference=$(compose_caddy_image "$state_dir/releases/$generation/docker-compose.yml") &&
+      [[ -n $reference ]]; then
+      references+=("$reference")
+    fi
+  fi
+
+  identifier=$(docker image inspect --format '{{.Id}}' "$current_image") || return 1
+  [[ -n $identifier ]] || return 1
+  keep[$identifier]=1
+  for reference in "${references[@]}"; do
+    if identifier=$(docker image inspect --format '{{.Id}}' "$reference" 2>/dev/null) &&
+      [[ -n $identifier ]]; then
+      keep[$identifier]=1
+    fi
+  done
+  output=$(docker ps --all --quiet --no-trunc) || return 1
+  while IFS= read -r container; do
+    [[ -n $container ]] || continue
+    identifier=$(docker inspect --format '{{.Image}}' "$container") || return 1
+    [[ -n $identifier ]] || return 1
+    keep[$identifier]=1
+  done <<<"$output"
+
+  output=$(docker image ls --all --quiet --no-trunc) || return 1
+  output=$(LC_ALL=C sort -u <<<"$output")
+  while IFS= read -r identifier; do
+    [[ -n $identifier && -z ${keep[$identifier]:-} ]] || continue
+    names=$(docker image inspect \
+      --format '{{range .RepoDigests}}{{println .}}{{end}}{{range .RepoTags}}{{println .}}{{end}}' \
+      "$identifier") || continue
+    owned=false
+    protected=false
+    while IFS= read -r name; do
+      [[ -n $name ]] || continue
+      case $name in
+        "$repository"@* | "$repository":* | caddy@* | caddy:* | docker.io/library/caddy@* | docker.io/library/caddy:*)
+          owned=true
+          ;;
+      esac
+      for reference in "${references[@]}"; do
+        if [[ $name == *"@${reference##*@}" ]]; then
+          protected=true
+        fi
+      done
+    done <<<"$names"
+    if [[ $owned == true && $protected != true ]]; then
+      if docker image rm "$identifier" >/dev/null; then
+        echo "Removed unreferenced release image $identifier."
+      else
+        echo "Retention kept image $identifier because Docker refused to remove it." >&2
+      fi
+    fi
+  done <<<"$output"
+}
+
+remove_dangling_anonymous_volumes() {
+  local output
+  local volume
+  output=$(docker volume ls --quiet --filter dangling=true) || return 1
+  while IFS= read -r volume; do
+    [[ $volume =~ ^[a-f0-9]{64}$ ]] || continue
+    docker volume rm "$volume" >/dev/null || echo "Retention could not remove volume $volume." >&2
+  done <<<"$output"
+}
+
+apply_retention() {
+  exec 5>"$state_dir/deploy.lock"
+  if ! flock -w 300 5; then
+    echo "Retention skipped because another deployment holds the deployment lock." >&2
+    return 1
+  fi
+  remove_oldest_directories "$foodbox_root/backups" 'db-*' "$KEEP_DATABASE_BACKUPS" ||
+    echo "Database backup retention did not complete." >&2
+  remove_oldest_directories "$state_dir/preflight-backups" 'db-*' "$KEEP_PREFLIGHT_BACKUPS" ||
+    echo "Preflight backup retention did not complete." >&2
+  remove_unreferenced_releases || echo "Release state retention did not complete." >&2
+  remove_old_finished_jobs || echo "Deployment job retention did not complete." >&2
+  remove_unreferenced_release_images || echo "Image retention was skipped." >&2
+  remove_dangling_anonymous_volumes || echo "Volume retention did not complete." >&2
+  exec 5>&-
 }
 
 launch_job() {
@@ -261,6 +444,9 @@ case "$command_name" in
       public_url=$(<"$job_dir/public-url")
       bash "$job_dir/bundle/rollback.sh" "$public_url"
       result=$?
+    fi
+    if [[ $result == 0 ]]; then
+      apply_retention || echo "Retention did not run; the $operation result is unchanged." >&2
     fi
     set -e
     # Serialize terminal publication with status classification so a stale

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -24,9 +25,13 @@ import (
 	"github.com/LooLookProject/foodbox/backend/internal/service"
 	"github.com/LooLookProject/foodbox/backend/internal/slack"
 	"github.com/LooLookProject/foodbox/backend/internal/store"
+	"github.com/LooLookProject/foodbox/backend/internal/writerlock"
 )
 
-const shutdownTimeout = 10 * time.Second
+const (
+	shutdownTimeout    = 10 * time.Second
+	writerLockInterval = time.Second
+)
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -45,7 +50,12 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
-	menus, notifications, err := buildServices(cfg)
+	// The writer lock is released only by process exit: detached today-menu
+	// crawls may outlive run's context, and Docker restarts a failed process.
+	writerLock := writerlock.New(cfg.DBFileDir)
+	defer runtime.KeepAlive(writerLock)
+	role := &writerlock.Role{}
+	menus, notifications, err := buildServices(cfg, logger, role)
 	if err != nil {
 		return err
 	}
@@ -89,7 +99,9 @@ func run(logger *slog.Logger) error {
 	ready := make(chan struct{})
 	schedulerDone := make(chan error, 1)
 	go func() {
-		schedulerDone <- runner.Run(ctx, ready)
+		schedulerDone <- writerlock.Run(ctx, writerLock, role, writerLockInterval, logger, func(writerContext context.Context) error {
+			return runner.Run(writerContext, ready)
+		})
 	}()
 
 	serverDone := make(chan error, 1)
@@ -139,7 +151,11 @@ func run(logger *slog.Logger) error {
 	return resultErr
 }
 
-func buildServices(cfg *config.Config) (*service.MenuService, *service.NotificationService, error) {
+func buildServices(
+	cfg *config.Config,
+	logger *slog.Logger,
+	role *writerlock.Role,
+) (*service.MenuService, *service.NotificationService, error) {
 	repository, err := store.NewFileStore(cfg.DBFileDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open menu store: %w", err)
@@ -168,6 +184,9 @@ func buildServices(cfg *config.Config) (*service.MenuService, *service.Notificat
 		service.ParserFunc(ocr.Parse),
 		hashes,
 		service.WithPDFReader(pdfmenu.NewReader()),
+		service.WithLogger(logger),
+		service.WithWriterCheck(role.IsWriter),
+		service.WithReadinessCheck(role.Err),
 		service.WithDateClock(func() domain.LocalDate {
 			return domain.FromTime(time.Now().In(cfg.Location))
 		}),
@@ -184,6 +203,8 @@ func buildServices(cfg *config.Config) (*service.MenuService, *service.Notificat
 		service.WithNotificationDateClock(func() domain.LocalDate {
 			return domain.FromTime(time.Now().In(cfg.Location))
 		}),
+		service.WithNotificationLogger(logger),
+		service.WithNotificationWriterCheck(role.IsWriter),
 	)
 	return menus, notifications, nil
 }

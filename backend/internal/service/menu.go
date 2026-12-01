@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -133,6 +134,35 @@ func WithRemoveFile(remove func(string) error) MenuServiceOption {
 	}
 }
 
+// WithLogger records crawl and startup refresh outcomes.
+func WithLogger(logger *slog.Logger) MenuServiceOption {
+	return func(service *MenuService) {
+		if logger != nil {
+			service.logger = logger
+		}
+	}
+}
+
+// WithWriterCheck makes crawling, OCR, and database writes conditional on
+// isWriter. A read-only standby serves only stored menus.
+func WithWriterCheck(isWriter func() bool) MenuServiceOption {
+	return func(service *MenuService) {
+		if isWriter != nil {
+			service.isWriter = isWriter
+		}
+	}
+}
+
+// WithReadinessCheck makes Ready fail while check reports an error, such as a
+// writer lock that cannot be opened.
+func WithReadinessCheck(check func() error) MenuServiceOption {
+	return func(service *MenuService) {
+		if check != nil {
+			service.readiness = check
+		}
+	}
+}
+
 type MenuService struct {
 	repository Repository
 	crawler    Crawler
@@ -146,6 +176,9 @@ type MenuService struct {
 	maxImageBytes  int64
 	refreshTimeout time.Duration
 	removeFile     func(string) error
+	logger         *slog.Logger
+	isWriter       func() bool
+	readiness      func() error
 	crawlGate      chan struct{}
 	startupOnce    sync.Once
 
@@ -185,6 +218,9 @@ func NewMenuService(
 		maxImageBytes:  defaultMaxImageBytes,
 		refreshTimeout: todayRefreshTimeout,
 		removeFile:     os.Remove,
+		logger:         slog.New(slog.DiscardHandler),
+		isWriter:       alwaysWriter,
+		readiness:      func() error { return nil },
 		crawlGate:      make(chan struct{}, 1),
 		todayCrawls:    make(map[string]*todayCrawlCall),
 		todayFailures:  make(map[string]todayCrawlFailure),
@@ -196,16 +232,20 @@ func NewMenuService(
 }
 
 // Ready validates that the file repository is readable without waiting for any
-// external crawling or OCR dependency.
+// external crawling or OCR dependency. Only the writer checks writability, so a
+// standby never creates files in the database directory.
 func (s *MenuService) Ready(ctx context.Context) error {
 	if s.repository == nil {
 		return fmt.Errorf("repository: %w", ErrNotConfigured)
+	}
+	if err := s.readiness(); err != nil {
+		return err
 	}
 	_, err := s.repository.FindAll(ctx)
 	if err != nil {
 		return fmt.Errorf("read menu repository: %w", err)
 	}
-	if checker, ok := s.repository.(WritableChecker); ok {
+	if checker, ok := s.repository.(WritableChecker); ok && s.isWriter() {
 		if err := checker.CheckWritable(ctx); err != nil {
 			return fmt.Errorf("menu repository is not writable: %w", err)
 		}
@@ -243,6 +283,9 @@ func (s *MenuService) Today(ctx context.Context, date domain.LocalDate) (domain.
 	}
 	if found {
 		return menu, nil
+	}
+	if !s.isWriter() {
+		return domain.Menu{}, ErrMenuNotUploaded
 	}
 	return s.fetchMissingToday(ctx, date)
 }
@@ -359,63 +402,96 @@ func (s *MenuService) Crawl(ctx context.Context) error {
 }
 
 func (s *MenuService) CrawlWithOptions(ctx context.Context, options CrawlOptions) (CrawlResult, error) {
+	if !s.isWriter() {
+		return CrawlResult{}, ErrReadOnlyStandby
+	}
+	result, source, err := s.crawl(ctx, options)
+	switch {
+	case err != nil:
+		s.logger.Warn("menu crawl failed", "error", err)
+	case result.Skipped:
+		s.logger.Info("menu crawl skipped", "reason", "unchanged_document")
+	default:
+		message := "menu crawl stored"
+		if result.DryRun {
+			message = "menu crawl dry run parsed"
+		}
+		s.logger.Info(message, "source", source, "menus", len(result.Menus), "validMenus", countValid(result.Menus))
+	}
+	return result, err
+}
+
+func countValid(menus []domain.Menu) int {
+	count := 0
+	for _, menu := range menus {
+		if menu.Valid {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *MenuService) crawl(ctx context.Context, options CrawlOptions) (CrawlResult, string, error) {
 	if err := s.acquireCrawl(ctx); err != nil {
-		return CrawlResult{}, err
+		return CrawlResult{}, "", err
 	}
 	defer s.releaseCrawl()
 
 	if s.crawler == nil || s.ocr == nil || s.parser == nil || s.hashes == nil || s.repository == nil {
-		return CrawlResult{}, fmt.Errorf("crawl: %w", ErrNotConfigured)
+		return CrawlResult{}, "", fmt.Errorf("crawl: %w", ErrNotConfigured)
 	}
 
 	path, err := s.crawler.Download(ctx)
 	if err != nil {
-		return CrawlResult{}, fmt.Errorf("download menu image: %w", err)
+		return CrawlResult{}, "", fmt.Errorf("download menu image: %w", err)
 	}
 	if path == "" {
-		return CrawlResult{}, errors.New("download menu image: empty path")
+		return CrawlResult{}, "", errors.New("download menu image: empty path")
 	}
 	defer func() { _ = s.removeFile(path) }()
 
 	image, err := readFileLimited(path, s.maxImageBytes)
 	if err != nil {
-		return CrawlResult{}, fmt.Errorf("read menu image: %w", err)
+		return CrawlResult{}, "", fmt.Errorf("read menu image: %w", err)
 	}
 	hash := fmt.Sprintf("%x", md5.Sum(image))
 	lastHash, err := s.hashes.Load(ctx)
 	if err != nil {
-		return CrawlResult{}, fmt.Errorf("load image hash: %w", err)
+		return CrawlResult{}, "", fmt.Errorf("load image hash: %w", err)
 	}
 	if hash == lastHash && !options.DryRun {
 		covered, err := s.hasCurrentCoverage(ctx)
 		if err != nil {
-			return CrawlResult{}, err
+			return CrawlResult{}, "", err
 		}
 		if covered {
-			return CrawlResult{Hash: hash, Skipped: true}, nil
+			return CrawlResult{Hash: hash, Skipped: true}, "", nil
 		}
 	}
 
-	menus, err := s.parseDownload(ctx, image)
+	menus, source, err := s.parseDownload(ctx, image)
 	if err != nil {
-		return CrawlResult{}, err
+		return CrawlResult{}, "", err
 	}
 	result := CrawlResult{Menus: menus, Hash: hash, DryRun: options.DryRun}
 	if options.DryRun {
-		return result, nil
+		return result, source, nil
 	}
 	if err := s.repository.SaveAll(ctx, menus); err != nil {
-		return CrawlResult{}, fmt.Errorf("save parsed menus: %w", err)
+		return CrawlResult{}, "", fmt.Errorf("save parsed menus: %w", err)
 	}
 	// The hash is deliberately committed last. A failed OCR or DB write must be
 	// retried on the next crawl instead of suppressing the same image forever.
 	if err := s.hashes.Save(ctx, hash); err != nil {
-		return CrawlResult{}, fmt.Errorf("save image hash: %w", err)
+		return CrawlResult{}, "", fmt.Errorf("save image hash: %w", err)
 	}
-	return result, nil
+	return result, source, nil
 }
 
 func (s *MenuService) ParseAndSave(ctx context.Context, path string) ([]domain.Menu, error) {
+	if !s.isWriter() {
+		return nil, ErrReadOnlyStandby
+	}
 	if s.repository == nil || s.ocr == nil || s.parser == nil {
 		return nil, fmt.Errorf("parse and save: %w", ErrNotConfigured)
 	}
@@ -437,6 +513,9 @@ func (s *MenuService) ParseAndSave(ctx context.Context, path string) ([]domain.M
 // crawl gate so an OCR refresh cannot overwrite a manual correction while the
 // correction is being written.
 func (s *MenuService) SaveManual(ctx context.Context, date domain.LocalDate, menus []string) (domain.Menu, error) {
+	if !s.isWriter() {
+		return domain.Menu{}, ErrReadOnlyStandby
+	}
 	if s.repository == nil {
 		return domain.Menu{}, fmt.Errorf("save manual menu: %w", ErrNotConfigured)
 	}
@@ -464,31 +543,39 @@ func (s *MenuService) SaveManual(ctx context.Context, date domain.LocalDate, men
 	return menu, nil
 }
 
+// Parse sources reported by crawl logs.
+const (
+	parseSourceImageOCR = "image_ocr"
+	parseSourcePDFText  = "pdf_text"
+	parseSourcePDFOCR   = "pdf_ocr"
+)
+
 // parseDownload prefers a PDF's text layer and renders its first page for OCR
 // only when the text yields no valid menu. Other downloads are OCR images.
-func (s *MenuService) parseDownload(ctx context.Context, document []byte) ([]domain.Menu, error) {
+func (s *MenuService) parseDownload(ctx context.Context, document []byte) ([]domain.Menu, string, error) {
 	if !bytes.HasPrefix(document, pdfSignature) {
-		return s.parse(ctx, document)
+		menus, err := s.parse(ctx, document)
+		return menus, parseSourceImageOCR, err
 	}
 	if s.pdf == nil {
-		return nil, fmt.Errorf("parse menu PDF: %w", ErrNotConfigured)
+		return nil, "", fmt.Errorf("parse menu PDF: %w", ErrNotConfigured)
 	}
 	menus, textErr := s.pdf.ParseText(ctx, document, s.now())
 	if textErr == nil && hasValidMenu(menus) {
-		return menus, nil
+		return menus, parseSourcePDFText, nil
 	}
 	if textErr == nil {
 		textErr = errors.New("no valid menus in PDF text")
 	}
 	image, err := s.pdf.RenderFirstPage(ctx, document)
 	if err != nil {
-		return nil, errors.Join(textErr, fmt.Errorf("render menu PDF: %w", err))
+		return nil, "", errors.Join(textErr, fmt.Errorf("render menu PDF: %w", err))
 	}
 	menus, err = s.parse(ctx, image)
 	if err != nil {
-		return nil, errors.Join(textErr, err)
+		return nil, "", errors.Join(textErr, err)
 	}
-	return menus, nil
+	return menus, parseSourcePDFOCR, nil
 }
 
 func hasValidMenu(menus []domain.Menu) bool {
@@ -537,9 +624,11 @@ func (s *MenuService) RefreshIfStale(ctx context.Context) error {
 	today := s.now()
 	for _, menu := range menus {
 		if compareDate(menu.Date, today) > 0 {
+			s.logger.Info("menu refresh skipped", "reason", "future_menu_present")
 			return nil
 		}
 	}
+	s.logger.Info("menu refresh crawling", "reason", "no_future_menu")
 	return s.Crawl(ctx)
 }
 

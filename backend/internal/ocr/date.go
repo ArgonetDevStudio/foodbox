@@ -16,7 +16,7 @@ func ParseEisoDate(value string, today domain.LocalDate) (domain.LocalDate, erro
 	value = strings.TrimSpace(strings.ReplaceAll(value, "윌", "월"))
 	match := eisoDatePattern.FindStringSubmatch(value)
 	if match == nil {
-		return domain.LocalDate{}, fmt.Errorf("invalid Eisodosirak date: %q", value)
+		return domain.LocalDate{}, fmt.Errorf("invalid menu date: %q", value)
 	}
 	month, _ := strconv.Atoi(match[1])
 	day, _ := strconv.Atoi(match[2])
@@ -41,7 +41,7 @@ func resolveClosestDate(today domain.LocalDate, month, day int) (domain.LocalDat
 		candidates = append(candidates, next)
 	}
 	if len(candidates) == 0 {
-		return domain.LocalDate{}, fmt.Errorf("invalid Eisodosirak date in adjacent years: %d월 %d일", month, day)
+		return domain.LocalDate{}, fmt.Errorf("invalid menu date in adjacent years: %d월 %d일", month, day)
 	}
 
 	closest := candidates[0]
