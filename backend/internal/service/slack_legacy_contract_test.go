@@ -59,13 +59,13 @@ func TestLegacySlackContractKoreanWeekdaysByteForByte(t *testing.T) {
 		date domain.LocalDate
 		want string
 	}{
-		{name: "Sunday", date: legacyDate(2025, 3, 30), want: "<2025-03-30 일요일> 점심 메뉴\n• 메뉴"},
-		{name: "Monday", date: legacyDate(2025, 3, 31), want: "<2025-03-31 월요일> 점심 메뉴\n• 메뉴"},
-		{name: "Tuesday", date: legacyDate(2025, 4, 1), want: "<2025-04-01 화요일> 점심 메뉴\n• 메뉴"},
-		{name: "Wednesday", date: legacyDate(2025, 4, 2), want: "<2025-04-02 수요일> 점심 메뉴\n• 메뉴"},
-		{name: "Thursday", date: legacyDate(2025, 4, 3), want: "<2025-04-03 목요일> 점심 메뉴\n• 메뉴"},
-		{name: "Friday", date: legacyDate(2025, 4, 4), want: "<2025-04-04 금요일> 점심 메뉴\n• 메뉴"},
-		{name: "Saturday", date: legacyDate(2025, 4, 5), want: "<2025-04-05 토요일> 점심 메뉴\n• 메뉴"},
+		{name: "Sunday", date: legacyDate(2025, 3, 30), want: "<2025-03-30 일요일> 아르고넷 점심 메뉴\n• 메뉴"},
+		{name: "Monday", date: legacyDate(2025, 3, 31), want: "<2025-03-31 월요일> 아르고넷 점심 메뉴\n• 메뉴"},
+		{name: "Tuesday", date: legacyDate(2025, 4, 1), want: "<2025-04-01 화요일> 아르고넷 점심 메뉴\n• 메뉴"},
+		{name: "Wednesday", date: legacyDate(2025, 4, 2), want: "<2025-04-02 수요일> 아르고넷 점심 메뉴\n• 메뉴"},
+		{name: "Thursday", date: legacyDate(2025, 4, 3), want: "<2025-04-03 목요일> 아르고넷 점심 메뉴\n• 메뉴"},
+		{name: "Friday", date: legacyDate(2025, 4, 4), want: "<2025-04-04 금요일> 아르고넷 점심 메뉴\n• 메뉴"},
+		{name: "Saturday", date: legacyDate(2025, 4, 5), want: "<2025-04-05 토요일> 아르고넷 점심 메뉴\n• 메뉴"},
 	}
 
 	for _, test := range tests {
@@ -81,10 +81,10 @@ func TestLegacySlackContractRegularWeekdayNotifications(t *testing.T) {
 		date domain.LocalDate
 		want string
 	}{
-		{name: "Monday", date: legacyDate(2025, 3, 24), want: "<2025-03-24 월요일> 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
-		{name: "Tuesday", date: legacyDate(2025, 3, 25), want: "<2025-03-25 화요일> 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
-		{name: "Thursday", date: legacyDate(2025, 3, 27), want: "<2025-03-27 목요일> 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
-		{name: "Friday", date: legacyDate(2025, 3, 28), want: "<2025-03-28 금요일> 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
+		{name: "Monday", date: legacyDate(2025, 3, 24), want: "<2025-03-24 월요일> 아르고넷 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
+		{name: "Tuesday", date: legacyDate(2025, 3, 25), want: "<2025-03-25 화요일> 아르고넷 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
+		{name: "Thursday", date: legacyDate(2025, 3, 27), want: "<2025-03-27 목요일> 아르고넷 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
+		{name: "Friday", date: legacyDate(2025, 3, 28), want: "<2025-03-28 금요일> 아르고넷 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"},
 	}
 
 	for _, test := range tests {
@@ -153,7 +153,7 @@ func TestLegacySlackContractEveryWednesdayAndMonthEndBoundary(t *testing.T) {
 					if remaining < 7 {
 						menu = "외식 🍽"
 					}
-					want := fmt.Sprintf("<%s 수요일> 점심 메뉴\n• %s", formatDate(date), menu)
+					want := fmt.Sprintf("<%s 수요일> 아르고넷 점심 메뉴\n• %s", formatDate(date), menu)
 					assertLegacyBytes(t, sender.messages[0].Text, want)
 				})
 			}
@@ -207,7 +207,7 @@ func TestLegacySlackContractTrustsStoredValidFlag(t *testing.T) {
 		{
 			name: "stored true sends even with one line", menus: []string{"oneMenu"}, valid: true,
 			wantStatus: NotificationSent, wantCalls: 1,
-			wantText: "<2025-03-31 월요일> 점심 메뉴\n• oneMenu",
+			wantText: "<2025-03-31 월요일> 아르고넷 점심 메뉴\n• oneMenu",
 		},
 		{
 			name: "stored false skips even with three lines", menus: []string{"oneMenu", "twoMenu", "threeMenu"}, valid: false,
@@ -287,7 +287,7 @@ func TestLegacySlackContractExternalMockReceivesExactJSON(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := <-requests
-			wantBody := []byte(`{"channel":"#foodbox","username":"점심봇","text":"\u003c2025-03-31 월요일\u003e 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음","icon_emoji":":bento:"}`)
+			wantBody := []byte(`{"channel":"#foodbox","username":"점심봇","text":"\u003c2025-03-31 월요일\u003e 아르고넷 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음","icon_emoji":":bento:"}`)
 			if got.method != http.MethodPost || got.path != "/services/T000/B000/legacy-token" || got.contentType != "application/json" {
 				t.Fatalf("method = %q, path = %q, content type = %q", got.method, got.path, got.contentType)
 			}

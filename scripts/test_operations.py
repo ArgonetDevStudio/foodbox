@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,9 @@ import unittest
 REPOSITORY = pathlib.Path(__file__).resolve().parents[1]
 IMAGE = "ghcr.io/argonetdevstudio/foodbox@sha256:" + "a" * 64
 PUBLIC_URL = "https://foodbox.example.com"
+LOCKED_SNAPSHOT = ("sudo -n bash -c", "flock --wait 60 9", ".writer.lock", "db_snapshot.py")
+# 2026-07-25 12:00 Asia/Seoul, outside the 08:55-09:05 notification window.
+DEFAULT_EPOCH = 1785034800
 VALID_DATABASE = [{"date": [2026, 7, 25], "menus": ["soup", "main", "side"], "valid": True}]
 
 
@@ -33,6 +37,7 @@ class OperationTests(unittest.TestCase):
         (self.root / "docker-compose.yml").write_text("services:\n  backend:\n    image: legacy:local\n", encoding="utf-8")
         (self.root / "db" / "db.json").write_text(json.dumps(VALID_DATABASE), encoding="utf-8")
         (self.root / ".mock-running").write_text("true", encoding="utf-8")
+        self._set_services({"backend": "running"})
         self._stage_deploy_bundle(self.root / ".incoming" / "test")
         self._write_mocks()
 
@@ -61,8 +66,27 @@ class OperationTests(unittest.TestCase):
             print(os.path.realpath(arguments[-1]))
         """)
         self._write_executable("flock", """
-            #!/usr/bin/env sh
-            exit 0
+            #!/usr/bin/env python3
+            import os, sys
+            arguments = sys.argv[1:]
+            index = 0
+            while index < len(arguments) and arguments[index].startswith("-"):
+                index += 2 if arguments[index] in ("-w", "--wait", "--timeout", "-E") else 1
+            command = arguments[index:]
+            if command == ["9"] and "--wait" in arguments and \
+                    os.environ.get("MOCK_LOCKED_SNAPSHOT_TIMEOUT"):
+                raise SystemExit(1)
+            if len(command) == 1 and command[0].isdigit():
+                try:
+                    os.fstat(int(command[0]))
+                except OSError:
+                    raise SystemExit(0)
+                os.execv("/usr/bin/flock", ["flock", *arguments])
+            if len(command) > 1:
+                if command[0].endswith(".writer.lock") and os.environ.get("MOCK_LOCKED_SNAPSHOT_TIMEOUT"):
+                    raise SystemExit(1)
+                os.execvp(command[1], command[1:])
+            raise SystemExit(0)
         """)
         self._write_executable("mv", """
             #!/usr/bin/env python3
@@ -93,10 +117,15 @@ class OperationTests(unittest.TestCase):
             #!/usr/bin/env python3
             import os, pathlib, sys
             arguments = sys.argv[1:]
+            with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as log:
+                log.write("sudo " + " ".join(arguments) + "\\n")
             if arguments == ["-n", "true"]:
                 raise SystemExit(0)
             if arguments and arguments[0] == "-n":
                 arguments = arguments[1:]
+            if os.environ.get("MOCK_REMOVE_LOCK_BEFORE_SNAPSHOT") and \
+                    any(argument.endswith(".writer.lock") for argument in arguments):
+                (pathlib.Path(os.environ["MOCK_ROOT"]) / "db" / ".writer.lock").unlink(missing_ok=True)
             if any(argument.endswith("db_snapshot.py") for argument in arguments):
                 root = pathlib.Path(os.environ["MOCK_ROOT"])
                 counter = root / ".snapshot-count"
@@ -109,18 +138,72 @@ class OperationTests(unittest.TestCase):
                 raise SystemExit(1)
             os.execvp(arguments[0], arguments)
         """)
+        self._write_executable("sleep", """
+            #!/usr/bin/env python3
+            import os, pathlib, sys, time
+            seconds = float(sys.argv[1])
+            with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as log:
+                log.write("sleep " + sys.argv[1] + "\\n")
+            clock = pathlib.Path(os.environ["MOCK_ROOT"]) / ".mock-clock"
+            elapsed = float(clock.read_text()) if clock.exists() else 0
+            clock.write_text(str(elapsed + seconds))
+            time.sleep(0.5 if seconds == 1 else 0.2 if seconds > 1 else 0)
+        """)
+        self._write_executable("date", """
+            #!/usr/bin/env python3
+            import os, pathlib, sys
+            if sys.argv[1:] != ["-u", "+%%s"]:
+                os.execv("/bin/date", ["date", *sys.argv[1:]])
+            clock = pathlib.Path(os.environ["MOCK_ROOT"]) / ".mock-clock"
+            elapsed = float(clock.read_text()) if clock.exists() else 0
+            print(int(int(os.environ.get("MOCK_EPOCH", "%d")) + elapsed))
+        """ % DEFAULT_EPOCH)
         self._write_executable("docker", """
             #!/usr/bin/env python3
-            import json, os, pathlib, sys
+            import json, os, pathlib, re, sys
             args = sys.argv[1:]
             root = pathlib.Path(os.environ["MOCK_ROOT"])
             with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as log:
                 log.write("docker " + " ".join(args) + "\\n")
-            if args and args[0] == "compose" and "config" in args and "--images" in args:
-                print("ghcr.io/argonetdevstudio/foodbox@sha256:" + "a" * 64)
-                print("caddy:2-alpine@sha256:" + "b" * 64)
-            elif args and args[0] == "compose" and "config" in args and "--services" in args:
+            state_path = root / ".mock-state.json"
+            state = json.loads(state_path.read_text()) if state_path.exists() else {}
+            images_path = root / ".mock-images.json"
+            images = json.loads(images_path.read_text()) if images_path.exists() else None
+            containers_path = root / ".mock-containers.json"
+            containers = json.loads(containers_path.read_text()) if containers_path.exists() else {}
+            volumes_path = root / ".mock-volumes.json"
+            volumes = json.loads(volumes_path.read_text()) if volumes_path.exists() else []
+            APP = re.compile(r"^(app(-blue|-green)?|backend)$")
+            VALUE_OPTIONS = ("--wait-timeout", "--pull", "--timeout", "-t", "--tail", "--format",
+                             "--filter", "--project-directory", "--env-file", "-f")
+
+            def save():
+                state_path.write_text(json.dumps(state, sort_keys=True))
+                running = any(status == "running" for service, status in state.items()
+                              if service != "caddy")
+                (root / ".mock-running").write_text("true" if running else "false")
+
+            def bump(name):
+                path = root / name
+                current = int(path.read_text()) + 1 if path.exists() else 1
+                path.write_text(str(current))
+                return current
+
+            def positional(rest):
+                values = []
+                skip = False
+                for argument in rest:
+                    if skip:
+                        skip = False
+                    elif argument in VALUE_OPTIONS:
+                        skip = True
+                    elif not argument.startswith("-"):
+                        values.append(argument)
+                return values
+
+            def compose_services():
                 compose_path = pathlib.Path(args[args.index("-f") + 1])
+                services = []
                 in_services = False
                 for line in compose_path.read_text(encoding="utf-8").splitlines():
                     if line == "services:":
@@ -128,61 +211,165 @@ class OperationTests(unittest.TestCase):
                         continue
                     if in_services and line and not line.startswith(" "):
                         break
-                    if (in_services and line.startswith("  ")
-                            and not line.startswith("    ") and line.endswith(":")):
-                        print(line.strip()[:-1])
-            elif args and args[0] == "compose" and "stop" in args:
-                count = root / ".stop-count"
-                count.write_text(str(int(count.read_text()) + 1) if count.exists() else "1")
-                if not os.environ.get("MOCK_STOP_UNCERTAIN"):
-                    (root / ".mock-running").write_text("false")
-            elif args and args[0] == "compose" and "ps" in args and "--quiet" in args:
-                service = args[-1] if args[-1] not in ("--quiet", "--all") else ""
-                if service in ("app", "backend"):
-                    print("cid-app")
-                elif service:
-                    print("cid-" + service)
-                else:
-                    print("cid-app")
-                    print("cid-caddy")
-                    if os.environ.get("MOCK_RUNNING_ORPHAN"):
-                        print("cid-orphan")
-                if service == "app" and os.environ.get("MOCK_TWO_WRITERS"):
-                    print("cid-app-2")
-            elif args and args[0] == "compose" and "up" in args:
-                count = root / ".up-count"
-                current = int(count.read_text()) + 1 if count.exists() else 1
-                count.write_text(str(current))
-                (root / ".mock-running").write_text("true")
-                if current == 1 and os.environ.get("MOCK_ADD_ON_FIRST_UP"):
+                    match = re.match(r"^  ([A-Za-z0-9_-]+):( |$)", line)
+                    if in_services and match:
+                        services.append(match.group(1))
+                return services
+
+            def mutate_database():
+                marker = root / ".mutated"
+                if marker.exists():
+                    return
+                marker.write_text("1")
+                if os.environ.get("MOCK_ADD_ON_FIRST_UP"):
                     rows = json.loads((root / "db" / "db.json").read_text())
                     rows.append({"date": [2026, 7, 26], "menus": ["new", "menu", "row"], "valid": True})
                     (root / "db" / "db.json").write_text(json.dumps(rows))
-                if current == 1 and os.environ.get("MOCK_CORRUPT_ONCE"):
+                if os.environ.get("MOCK_CORRUPT_ONCE"):
                     (root / "db" / "db.json").write_text("[]", encoding="utf-8")
                     (root / "db" / "metadata.json").write_text('{"lastImageHash":"bad"}', encoding="utf-8")
-                if current == 1 and os.environ.get("MOCK_MUTATE_ON_FIRST_UP"):
+                if os.environ.get("MOCK_MUTATE_ON_FIRST_UP"):
                     rows = json.loads((root / "db" / "db.json").read_text())
                     rows[0]["menus"][0] = "mutated"
                     (root / "db" / "db.json").write_text(json.dumps(rows), encoding="utf-8")
-                if current == 1 and os.environ.get("MOCK_DELETE_ON_FIRST_UP"):
+                if os.environ.get("MOCK_DELETE_ON_FIRST_UP"):
                     (root / "db" / "db.json").unlink()
-                if current == 1 and os.environ.get("MOCK_INVALID_ON_FIRST_UP"):
+                if os.environ.get("MOCK_INVALID_ON_FIRST_UP"):
                     (root / "db" / "db.json").write_text("{", encoding="utf-8")
-                if current == 1 and os.environ.get("MOCK_DAMAGE_PERSISTENT_FILES_ON_FIRST_UP"):
+                if os.environ.get("MOCK_DAMAGE_PERSISTENT_FILES_ON_FIRST_UP"):
                     (root / "db" / "db.backup.json").unlink()
                     (root / "db" / "metadata.json").write_text(
                         '{"lastImageHash":7}', encoding="utf-8")
                     (root / "db" / "future state.bin").write_bytes(b"damaged")
-                if current == 1 and os.environ.get("MOCK_FAIL_FIRST_UP"):
-                    raise SystemExit(1)
+
+            def digest_name(reference):
+                if "@" not in reference:
+                    return reference
+                repository, digest = reference.split("@", 1)
+                if ":" in repository.rsplit("/", 1)[-1]:
+                    repository = repository.rsplit(":", 1)[0]
+                return repository + "@" + digest
+
+            def find_image(reference):
+                for image in images or []:
+                    if reference == image["id"] or reference in image["names"] or \\
+                            digest_name(reference) in image["names"]:
+                        return image
+                return None
+
+            if args and args[0] == "compose":
+                index = 1
+                while index < len(args) and args[index] in ("--project-directory", "--env-file", "-f"):
+                    index += 2
+                command = args[index]
+                rest = args[index + 1:]
+                targets = positional(rest)
+                if command == "config" and "--images" in rest:
+                    print("ghcr.io/argonetdevstudio/foodbox@sha256:" + "a" * 64)
+                    print("caddy:2-alpine@sha256:" + "b" * 64)
+                elif command == "config" and "--services" in rest:
+                    print("\\n".join(compose_services()))
+                elif command == "stop":
+                    bump(".stop-count")
+                    if not os.environ.get("MOCK_STOP_UNCERTAIN"):
+                        for service in targets or compose_services():
+                            if service in state:
+                                state[service] = "stopped"
+                        save()
+                elif command == "ps" and "--quiet" in rest:
+                    compose_file = args[args.index("-f") + 1]
+                    if os.environ.get("MOCK_RETIRED_RUNNING") and "/transaction." in compose_file:
+                        print("cid-retired-running")
+                    if targets:
+                        service = targets[0]
+                        if service in state:
+                            print("cid-" + service)
+                            if APP.match(service) and os.environ.get("MOCK_TWO_WRITERS"):
+                                print("cid-" + service + "-2")
+                    else:
+                        for service in sorted(state):
+                            print("cid-" + service)
+                        if os.environ.get("MOCK_RUNNING_ORPHAN"):
+                            print("cid-orphan")
+                elif command == "up":
+                    services = targets or compose_services()
+                    if os.environ.get("MOCK_REMOVE_LOCK_ON_UP") and \
+                            any(APP.match(service) for service in services):
+                        (root / "db" / ".writer.lock").unlink(missing_ok=True)
+                    others_running = any(APP.match(service) and status == "running" and
+                                         service not in services for service, status in state.items())
+                    for service in services:
+                        state[service] = "running"
+                    save()
+                    if any(APP.match(service) for service in services):
+                        current = bump(".up-count")
+                        if not others_running:
+                            mutate_database()
+                        if current == 1 and os.environ.get("MOCK_FAIL_FIRST_UP"):
+                            raise SystemExit(1)
+                elif command == "rm":
+                    for service in targets:
+                        if "--stop" in rest or state.get(service) != "running":
+                            state.pop(service, None)
+                    save()
+                elif command == "logs" and targets and APP.match(targets[0]):
+                    service = targets[0]
+                    bump(".logs-count")
+                    if state.get(service) == "running":
+                        mutate_database()
+                    if state.get(service) == "running" and \\
+                            service != os.environ.get("MOCK_NO_PROMOTION_SERVICE"):
+                        print('{"level":"INFO","msg":"database writer lock acquired"}')
+                elif command == "exec":
+                    if os.environ.get("MOCK_CADDY_RELOAD_FAILURES") and \\
+                            bump(".reload-count") <= int(os.environ["MOCK_CADDY_RELOAD_FAILURES"]):
+                        raise SystemExit(1)
+                    if state.get("caddy") != "running":
+                        raise SystemExit(1)
             elif args[:2] == ["inspect", "--format"]:
                 template = args[2]
+                container = args[-1]
                 if template == "{{.State.Running}}":
-                    if args[-1] == "cid-orphan" and os.environ.get("MOCK_RUNNING_ORPHAN"):
+                    if container == "cid-retired-running":
                         print("true")
+                    elif container == "cid-orphan":
+                        print("true" if os.environ.get("MOCK_RUNNING_ORPHAN") else "false")
                     else:
-                        print((root / ".mock-running").read_text())
+                        service = container[len("cid-"):]
+                        if service.endswith("-2"):
+                            service = service[:-2]
+                        print("true" if state.get(service) == "running" else "false")
+                elif template == "{{.Image}}":
+                    if container not in containers:
+                        raise SystemExit(1)
+                    print(containers[container])
+            elif args[:2] == ["image", "inspect"]:
+                reference = args[-1]
+                image = find_image(reference)
+                if "--format" not in args:
+                    raise SystemExit(0 if images is None or image else 1)
+                if image is None:
+                    raise SystemExit(1)
+                template = args[args.index("--format") + 1]
+                if template == "{{.Id}}":
+                    print(image["id"])
+                else:
+                    for name in image["names"]:
+                        print(name)
+            elif args[:2] == ["image", "ls"]:
+                for image in images or []:
+                    print(image["id"])
+            elif args[:2] == ["image", "rm"]:
+                images = [image for image in images or [] if image["id"] != args[-1]]
+                images_path.write_text(json.dumps(images))
+            elif args[:2] == ["ps", "--all"]:
+                for container in containers:
+                    print(container)
+            elif args[:2] == ["volume", "ls"]:
+                for volume in volumes:
+                    print(volume)
+            elif args[:2] == ["volume", "rm"]:
+                volumes_path.write_text(json.dumps([volume for volume in volumes if volume != args[-1]]))
             raise SystemExit(0)
         """)
         self._write_executable("curl", """
@@ -192,6 +379,12 @@ class OperationTests(unittest.TestCase):
             output = pathlib.Path(args[args.index("--output") + 1])
             url = args[-1]
             root = pathlib.Path(os.environ["MOCK_ROOT"])
+            unhealthy = os.environ.get("MOCK_UNHEALTHY_IMAGE")
+            deploy_env = root / ".deploy.env"
+            if unhealthy and deploy_env.exists() and unhealthy in deploy_env.read_text():
+                output.write_text("unavailable", encoding="utf-8")
+                print("503", end="")
+                raise SystemExit(0)
             if url.endswith("/healthz"):
                 body = {"status": 200, "error": None, "data": {"ready": True}}
                 output.write_text(json.dumps(body, separators=(",", ":")), encoding="utf-8")
@@ -200,6 +393,12 @@ class OperationTests(unittest.TestCase):
                 data = [{"date": f'{row["date"][0]:04d}-{row["date"][1]:02d}-{row["date"][2]:02d}',
                          "menus": row["menus"] if row["menus"] is not None else [],
                          "isValid": row["valid"]} for row in reversed(rows)]
+                lunch_plan = os.environ.get("MOCK_API_LUNCH_PLAN")
+                if lunch_plan:
+                    for item in data:
+                        item["lunchPlan"] = None
+                    target = [item for item in data if item["isValid"] == (lunch_plan != "invalid")]
+                    target[0]["lunchPlan"] = "외식 🍽"
                 output.write_text(json.dumps({"status": 200, "error": None, "data": data},
                                              separators=(",", ":")), encoding="utf-8")
             else:
@@ -255,16 +454,37 @@ class OperationTests(unittest.TestCase):
             snapshot.append((relative, mode, contents))
         return snapshot
 
-    def _configure_go_release(self):
+    def _set_services(self, services):
+        (self.root / ".mock-state.json").write_text(json.dumps(services), encoding="utf-8")
+        running = any(status == "running" for service, status in services.items()
+                      if service != "caddy")
+        (self.root / ".mock-running").write_text("true" if running else "false", encoding="utf-8")
+
+    def _services(self):
+        return json.loads((self.root / ".mock-state.json").read_text(encoding="utf-8"))
+
+    def _commands(self):
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def _first_command(self, *fragments):
+        for index, line in enumerate(self._commands()):
+            if all(fragment in line for fragment in fragments):
+                return index
+        self.fail(f"no command contains {fragments}")
+
+    def _configure_go_release(self, lock=True, running="app-blue"):
         old_image = "ghcr.io/argonetdevstudio/foodbox@sha256:" + "c" * 64
         shutil.copy2(REPOSITORY / "docker-compose.yml", self.root / "docker-compose.yml")
         shutil.copy2(REPOSITORY / "deploy" / "Caddyfile", self.root / "deploy" / "Caddyfile")
         (self.root / ".deploy.env").write_text(
             f"FOODBOX_IMAGE={old_image}\nDOMAIN=foodbox.example.com\n", encoding="utf-8")
+        self._set_services({running: "running", "caddy": "running"})
+        if lock:
+            (self.root / "db" / ".writer.lock").write_bytes(b"")
         return old_image
 
-    def _configure_rollback_release(self):
-        current_image = self._configure_go_release()
+    def _configure_rollback_release(self, lock=True):
+        current_image = self._configure_go_release(lock=lock)
         state = self.root / ".deploy-state"
         previous = state / "releases" / "release-previous"
         previous.mkdir(parents=True)
@@ -385,6 +605,17 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(database.read_bytes(), original)
         self.assertEqual(json.loads(database.read_text(encoding="utf-8")), legacy)
 
+    def test_deploy_accepts_lunch_plan_api_field(self):
+        result = self._run_deploy(MOCK_API_LUNCH_PLAN="valid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_deploy_rejects_lunch_plan_on_invalid_menu(self):
+        (self.root / "db" / "db.json").write_text(json.dumps(
+            [{"date": [2026, 7, 22], "menus": ["holiday"], "valid": False}] + VALID_DATABASE), encoding="utf-8")
+        result = self._run_deploy(MOCK_API_LUNCH_PLAN="invalid")
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        self.assertIn("API parity validation failed", result.stderr)
+
     def test_first_cutover_ignores_running_orphan_outside_starting_compose(self):
         result = self._run_deploy(MOCK_RUNNING_ORPHAN=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -474,7 +705,7 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 11, result.stdout + result.stderr)
 
     def test_go_to_go_failure_preserves_added_rows_and_recovers_exact_release(self):
-        old_image = self._configure_go_release()
+        old_image = self._configure_go_release(lock=False)
         result = self._run_deploy(MOCK_ADD_ON_FIRST_UP=True, MOCK_FAIL_FIRST_UP=True)
         self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
         rows = json.loads((self.root / "db" / "db.json").read_text())
@@ -501,7 +732,7 @@ class OperationTests(unittest.TestCase):
         self.assertFalse(list((self.root / ".deploy-state").glob("rollback.*")))
 
     def test_manual_rollback_final_snapshot_failure_restarts_only_after_baseline_check(self):
-        current_image, _ = self._configure_rollback_release()
+        current_image, _ = self._configure_rollback_release(lock=False)
         result = self._run_rollback(MOCK_SNAPSHOT_FAIL_AT=2)
         self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
         self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
@@ -518,7 +749,7 @@ class OperationTests(unittest.TestCase):
         (self.root / "db" / "db.backup.json").write_bytes(backup_contents)
         (self.root / "db" / "metadata.json").write_bytes(metadata_contents)
         (self.root / "db" / "future state.bin").write_bytes(custom_contents)
-        self._configure_rollback_release()
+        self._configure_rollback_release(lock=False)
         result = self._run_rollback(
             MOCK_SNAPSHOT_FAIL_AT=2,
             MOCK_DAMAGE_PERSISTENT_FILES_ON_FIRST_UP=True,
@@ -577,7 +808,7 @@ class OperationTests(unittest.TestCase):
         self.assertFalse((self.root / ".stop-count").exists())
 
     def test_manual_rollback_stop_uncertainty_exits_11_without_starting_target(self):
-        self._configure_rollback_release()
+        self._configure_rollback_release(lock=False)
         result = self._run_rollback(MOCK_STOP_UNCERTAIN=True)
         self.assertEqual(result.returncode, 11, result.stdout + result.stderr)
         self.assertFalse((self.root / ".up-count").exists())
@@ -611,6 +842,442 @@ class OperationTests(unittest.TestCase):
         self.assertNotEqual(previous_image, current_image)
         self.assertEqual(database.read_bytes(), original)
         self.assertEqual(json.loads(database.read_text(encoding="utf-8")), legacy)
+
+    def test_rollback_accepts_lunch_plan_api_field(self):
+        _, previous_image = self._configure_rollback_release()
+        result = self._run_rollback(MOCK_API_LUNCH_PLAN="valid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"FOODBOX_IMAGE={previous_image}", (self.root / ".deploy.env").read_text())
+
+    def _assert_caddy_never_stopped(self):
+        for line in self._commands():
+            if " compose " in line and (" stop " in line or line.endswith(" stop")):
+                self.assertRegex(line, r" (app|app-blue|app-green|backend)$", line)
+            self.assertNotIn(" down", line)
+        self.assertEqual(self._services().get("caddy"), "running")
+
+    def _configure_single_app_layout(self):
+        old_image = "ghcr.io/argonetdevstudio/foodbox@sha256:" + "c" * 64
+        (self.root / "docker-compose.yml").write_text(
+            "services:\n  app:\n    image: ${FOODBOX_IMAGE}\n"
+            "  caddy:\n    image: caddy:2-alpine@sha256:" + "b" * 64 + "\n",
+            encoding="utf-8")
+        (self.root / "deploy" / "Caddyfile").write_text("{$DOMAIN} {\n\treverse_proxy app:8080\n}\n",
+                                                        encoding="utf-8")
+        (self.root / ".deploy.env").write_text(
+            f"FOODBOX_IMAGE={old_image}\nDOMAIN=foodbox.example.com\n", encoding="utf-8")
+        self._set_services({"app": "running", "caddy": "running"})
+        return old_image
+
+    def test_overlap_deploy_starts_standby_before_handing_over_the_writer_lock(self):
+        self._configure_go_release()
+        result = self._run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cutover mode: overlap; target slot: app-green.", result.stdout)
+        standby = self._first_command("docker compose", " up ", "app-green")
+        reload = self._first_command("caddy reload")
+        snapshot = self._first_command(*LOCKED_SNAPSHOT)
+        stop = self._first_command("docker compose", " stop ", "app-blue")
+        promotion = self._first_command("docker compose", " logs ", "app-green")
+        self.assertLess(standby, reload)
+        self.assertLess(reload, snapshot)
+        self.assertLess(snapshot, stop)
+        self.assertLess(stop, promotion)
+        self.assertEqual(self._services(),
+                         {"app-blue": "stopped", "app-green": "running", "caddy": "running"})
+        self._assert_caddy_never_stopped()
+        self.assertEqual(len(list((self.root / "backups").glob("db-*/manifest.json"))), 1)
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
+        self.assertIn(f"FOODBOX_IMAGE={IMAGE}", (self.root / ".deploy.env").read_text())
+        pointer = (self.root / ".deploy-state" / "previous-release").read_text().strip()
+        self.assertIn("c" * 64, (self.root / ".deploy-state" / "releases" / pointer /
+                                 "deploy.env").read_text())
+
+    def test_overlap_deploy_alternates_slots(self):
+        self._configure_go_release(running="app-green")
+        result = self._run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cutover mode: overlap; target slot: app-blue.", result.stdout)
+        self.assertEqual(self._services(),
+                         {"app-blue": "running", "app-green": "stopped", "caddy": "running"})
+
+    def test_overlap_standby_failure_removes_target_and_keeps_old_writer(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_FAIL_FIRST_UP=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self.assertFalse(any(" stop " in line and "app-blue" in line for line in self._commands()))
+        self.assertFalse(any("db_snapshot.py" in line and ".writer.lock" in line
+                             for line in self._commands()))
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
+        self.assertFalse(list((self.root / ".deploy-state").glob("transaction.*")))
+        self._assert_caddy_never_stopped()
+
+    def test_overlap_caddy_reload_failure_aborts_before_switch(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_CADDY_RELOAD_FAILURES=10)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+        self.assertEqual((self.root / "docker-compose.yml").read_bytes(),
+                         (REPOSITORY / "docker-compose.yml").read_bytes())
+
+    def test_overlap_old_writer_stop_uncertainty_aborts_before_switch(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_STOP_UNCERTAIN=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+
+    def test_overlap_failure_after_switch_restores_old_slot_and_keeps_new_rows(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_ADD_ON_FIRST_UP=True, MOCK_UNHEALTHY_IMAGE=IMAGE)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        rows = json.loads((self.root / "db" / "db.json").read_text())
+        self.assertEqual([row["date"] for row in rows], [[2026, 7, 25], [2026, 7, 26]])
+        self.assertEqual(self._services(),
+                         {"app-blue": "running", "app-green": "stopped", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+        self.assertFalse(list((self.root / ".deploy-state").glob("transaction.*")))
+        self._assert_caddy_never_stopped()
+
+    def test_overlap_corruption_after_switch_restores_snapshot_and_old_slot(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_CORRUPT_ONCE=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
+        self.assertFalse((self.root / "db" / "metadata.json").exists())
+        self.assertEqual(self._services()["app-blue"], "running")
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+
+    def test_overlap_locked_snapshot_timeout_restores_old_slot(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_LOCKED_SNAPSHOT_TIMEOUT=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services(),
+                         {"app-blue": "running", "app-green": "stopped", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
+
+    def test_overlap_promotion_timeout_restores_old_slot(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_NO_PROMOTION_SERVICE="app-green")
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertIn("app-green", result.stderr)
+        self.assertEqual(self._services()["app-blue"], "running")
+        self.assertNotEqual(self._services().get("app-green"), "running")
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+
+    def test_missing_writer_lock_uses_stop_first_without_stopping_caddy(self):
+        self._configure_go_release(lock=False)
+        result = self._run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cutover mode: stop-first; target slot: app-green.", result.stdout)
+        self.assertLess(self._first_command("docker compose", " stop ", "app-blue"),
+                        self._first_command("docker compose", " up ", "app-green"))
+        self.assertEqual(self._services(),
+                         {"app-blue": "stopped", "app-green": "running", "caddy": "running"})
+        self._assert_caddy_never_stopped()
+
+    def test_single_app_layout_moves_to_slots_with_stop_first(self):
+        self._configure_single_app_layout()
+        result = self._run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cutover mode: stop-first; target slot: app-blue.", result.stdout)
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self._assert_caddy_never_stopped()
+        self._assert_only_retired_services_removed(["app"])
+
+    def _assert_only_retired_services_removed(self, retired):
+        removals = [line for line in self._commands() if " compose " in line and " rm " in line]
+        self.assertEqual(len(removals), 1, removals)
+        self.assertRegex(removals[0], r"-f \S+/(transaction|rollback)\.[^/ ]+/docker-compose\.yml rm ")
+        self.assertNotIn("--stop", removals[0])
+        self.assertTrue(removals[0].endswith(" rm --force " + " ".join(retired)), removals[0])
+        self.assertFalse(any("--remove-orphans" in line for line in self._commands()))
+
+    def test_running_retired_container_is_never_removed(self):
+        self._configure_single_app_layout()
+        result = self._run_deploy(MOCK_RETIRED_RUNNING=True)
+        self.assertEqual(result.returncode, 11, result.stdout + result.stderr)
+        self.assertIn("could not be proven stopped and removed", result.stderr)
+        self.assertFalse(any(" compose " in line and " rm " in line for line in self._commands()))
+        self.assertEqual(self._services(),
+                         {"app": "stopped", "app-blue": "running", "caddy": "running"})
+        self.assertFalse(list((self.root / ".deploy-state").glob("transaction.*")))
+
+    def test_slot_deploys_never_remove_containers(self):
+        self._configure_go_release()
+        result = self._run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(any(" compose " in line and " rm " in line for line in self._commands()))
+        self.assertFalse(any("--remove-orphans" in line for line in self._commands()))
+
+    def _assert_notification_window_wait(self, result, before, stop):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"Waiting 4[0-2][0-9]s until 09:05 Asia/Seoul")
+        wait = next(index for index, line in enumerate(self._commands())
+                    if re.fullmatch(r"sleep 4[0-2][0-9]", line))
+        self.assertLess(before, wait)
+        self.assertLess(wait, stop)
+        clock = float((self.root / ".mock-clock").read_text())
+        self.assertGreaterEqual(clock, 7 * 60)
+
+    def test_overlap_deploy_waits_out_the_notification_window_before_the_handover(self):
+        self._configure_go_release()
+        # 2026-07-25 08:58 Asia/Seoul.
+        result = self._run_deploy(MOCK_EPOCH=DEFAULT_EPOCH - 3 * 3600 - 2 * 60)
+        self._assert_notification_window_wait(
+            result, self._first_command("docker compose", " up ", "app-green"),
+            self._first_command("docker compose", " stop ", "app-blue"))
+        self.assertGreater(self._first_command(*LOCKED_SNAPSHOT),
+                           next(index for index, line in enumerate(self._commands())
+                                if re.fullmatch(r"sleep 4[0-2][0-9]", line)))
+
+    def test_stop_first_deploy_waits_out_the_notification_window_before_stopping(self):
+        self._configure_go_release(lock=False)
+        result = self._run_deploy(MOCK_EPOCH=DEFAULT_EPOCH - 3 * 3600 - 2 * 60)
+        self._assert_notification_window_wait(
+            result, self._first_command("db_snapshot.py"),
+            self._first_command("docker compose", " stop ", "app-blue"))
+
+    def test_overlap_rollback_waits_out_the_notification_window_before_the_handover(self):
+        self._configure_rollback_release()
+        result = self._run_rollback(MOCK_EPOCH=DEFAULT_EPOCH - 3 * 3600 - 2 * 60)
+        self._assert_notification_window_wait(
+            result, self._first_command("docker compose", " up ", "app-green"),
+            self._first_command("docker compose", " stop ", "app-blue"))
+
+    def test_notification_window_boundaries(self):
+        for offset, waits in ((-3 * 3600 - 5 * 60 - 1, False), (-3 * 3600 - 5 * 60, True),
+                              (-3 * 3600 + 5 * 60 - 1, True), (-3 * 3600 + 5 * 60, False)):
+            with self.subTest(offset=offset):
+                self.log.unlink(missing_ok=True)
+                (self.root / ".mock-clock").unlink(missing_ok=True)
+                for leftover in (self.root / ".deploy-state").glob("releases/*"):
+                    shutil.rmtree(leftover)
+                (self.root / ".deploy-state" / "previous-release").unlink(missing_ok=True)
+                self._configure_go_release(lock=False)
+                self._stage_deploy_bundle(self.root / ".incoming" / "test")
+                result = self._run_deploy(MOCK_EPOCH=DEFAULT_EPOCH + offset)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual("Waiting " in result.stdout, waits, result.stdout)
+
+    def test_overlap_deploy_never_creates_a_missing_writer_lock(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_REMOVE_LOCK_ON_UP=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertIn("writer lock file is missing; the final snapshot never creates it", result.stderr)
+        self.assertFalse((self.root / "db" / ".writer.lock").exists())
+        self.assertFalse(any(" stop " in line and "app-blue" in line for line in self._commands()))
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+
+    def test_locked_snapshot_fails_instead_of_creating_a_vanished_writer_lock(self):
+        old_image = self._configure_go_release()
+        result = self._run_deploy(MOCK_REMOVE_LOCK_BEFORE_SNAPSHOT=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertIn("The final writer-locked database snapshot failed.", result.stderr)
+        self.assertFalse((self.root / "db" / ".writer.lock").exists())
+        self.assertEqual(self._services(),
+                         {"app-blue": "running", "app-green": "stopped", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
+
+    def test_overlap_rollback_never_creates_a_missing_writer_lock(self):
+        current_image, _ = self._configure_rollback_release()
+        result = self._run_rollback(MOCK_REMOVE_LOCK_ON_UP=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertIn("writer lock file is missing; the final snapshot never creates it", result.stderr)
+        self.assertFalse((self.root / "db" / ".writer.lock").exists())
+        self.assertFalse(any(" stop " in line and "app-blue" in line for line in self._commands()))
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={current_image}", (self.root / ".deploy.env").read_text())
+
+    def test_single_app_layout_failure_restores_the_app_service(self):
+        old_image = self._configure_single_app_layout()
+        result = self._run_deploy(MOCK_FAIL_FIRST_UP=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services().get("app"), "running")
+        self.assertNotEqual(self._services().get("app-blue"), "running")
+        self.assertIn(f"FOODBOX_IMAGE={old_image}", (self.root / ".deploy.env").read_text())
+        self.assertIn("  app:\n", (self.root / "docker-compose.yml").read_text())
+
+    def test_overlap_rollback_hands_over_the_writer_lock(self):
+        _, previous_image = self._configure_rollback_release()
+        result = self._run_rollback()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Rollback mode: overlap; target service: app-green.", result.stdout)
+        self.assertLess(self._first_command("docker compose", " up ", "app-green"),
+                        self._first_command(*LOCKED_SNAPSHOT))
+        self.assertLess(self._first_command(*LOCKED_SNAPSHOT),
+                        self._first_command("docker compose", " stop ", "app-blue"))
+        self.assertEqual(self._services(),
+                         {"app-blue": "stopped", "app-green": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={previous_image}", (self.root / ".deploy.env").read_text())
+        self._assert_caddy_never_stopped()
+
+    def test_overlap_rollback_stop_uncertainty_keeps_starting_writer(self):
+        current_image, _ = self._configure_rollback_release()
+        result = self._run_rollback(MOCK_STOP_UNCERTAIN=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services(), {"app-blue": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={current_image}", (self.root / ".deploy.env").read_text())
+        self.assertFalse(list((self.root / ".deploy-state").glob("rollback.*")))
+
+    def test_overlap_rollback_locked_snapshot_failure_restores_starting_release(self):
+        current_image, _ = self._configure_rollback_release()
+        result = self._run_rollback(MOCK_LOCKED_SNAPSHOT_TIMEOUT=True)
+        self.assertEqual(result.returncode, 10, result.stdout + result.stderr)
+        self.assertEqual(self._services()["app-blue"], "running")
+        self.assertNotEqual(self._services().get("app-green"), "running")
+        self.assertIn(f"FOODBOX_IMAGE={current_image}", (self.root / ".deploy.env").read_text())
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
+
+    def test_rollback_to_single_app_layout_stops_slot_first(self):
+        _, previous_image = self._configure_rollback_release()
+        previous = self.root / ".deploy-state" / "releases" / "release-previous"
+        (previous / "docker-compose.yml").write_text(
+            "services:\n  app:\n    image: ${FOODBOX_IMAGE}\n"
+            "  caddy:\n    image: caddy:2-alpine@sha256:" + "b" * 64 + "\n",
+            encoding="utf-8")
+        result = self._run_rollback()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Rollback mode: stop-first; target service: app.", result.stdout)
+        self.assertEqual(self._services(), {"app": "running", "caddy": "running"})
+        self.assertIn(f"FOODBOX_IMAGE={previous_image}", (self.root / ".deploy.env").read_text())
+        self._assert_caddy_never_stopped()
+        self._assert_only_retired_services_removed(["app-blue", "app-green"])
+
+    def _write_retention_fixture(self):
+        current_image, previous_image = self._configure_rollback_release()
+        repository = "ghcr.io/argonetdevstudio/foodbox"
+        current_caddy = [line.split()[1] for line in
+                         (REPOSITORY / "docker-compose.yml").read_text().splitlines()
+                         if line.strip().startswith("image: caddy:")][0]
+        old_caddy = "caddy@sha256:" + "9" * 64
+        images = [
+            {"id": "sha256:" + "1" * 64, "names": [current_image]},
+            {"id": "sha256:" + "2" * 64, "names": [previous_image]},
+            {"id": "sha256:" + "3" * 64, "names": [repository + "@sha256:" + "e" * 64]},
+            {"id": "sha256:" + "4" * 64, "names": [repository + "@sha256:" + "f" * 64]},
+            {"id": "sha256:" + "5" * 64, "names": ["postgres:16"]},
+            {"id": "sha256:" + "6" * 64, "names": [current_caddy.replace(
+                current_caddy.split("@")[0], "caddy")]},
+            {"id": "sha256:" + "7" * 64, "names": [old_caddy]},
+            {"id": "sha256:" + "8" * 64, "names": []},
+        ]
+        (self.root / ".mock-images.json").write_text(json.dumps(images), encoding="utf-8")
+        (self.root / ".mock-containers.json").write_text(json.dumps({
+            "cid-app-blue": "sha256:" + "1" * 64,
+            "cid-stopped-old": "sha256:" + "4" * 64,
+        }), encoding="utf-8")
+        (self.root / ".mock-volumes.json").write_text(json.dumps(
+            ["a" * 64, "foodbox_caddy_data", "named-dangling"]), encoding="utf-8")
+        backups = self.root / "backups"
+        preflight = self.root / ".deploy-state" / "preflight-backups"
+        for index in range(7):
+            (backups / f"db-2026010{index}T000000Z-1").mkdir(parents=True)
+            (preflight / f"db-2026010{index}T000000Z-1").mkdir(parents=True)
+        (backups / "rejected-db-20260101T000000Z-1").mkdir()
+        releases = self.root / ".deploy-state" / "releases"
+        for name in ("release-YTosLE", "release-eAMtcx"):
+            (releases / name).mkdir()
+        jobs = self.root / ".deploy-state" / "jobs"
+        for index in range(12):
+            job = jobs / f"deploy-old-{index:02d}"
+            job.mkdir(parents=True)
+            (job / "status").write_text("0\n", encoding="utf-8")
+            os.utime(job / "status", (1_700_000_000 + index, 1_700_000_000 + index))
+        runner = self.root / "scripts" / "test-runner.sh"
+        return runner
+
+    def _run_retention_job(self, runner, exit_code):
+        runner.write_text(f"#!/usr/bin/env bash\nexit {exit_code}\n", encoding="utf-8")
+        runner.chmod(0o755)
+        self._write_executable("flock", """
+            #!/usr/bin/env python3
+            import os, sys
+            os.execv("/usr/bin/flock", ["flock", *sys.argv[1:]])
+        """)
+        job_id = f"rollback-retention-{exit_code}"
+        command = ["bash", str(self.root / "scripts" / "job.sh"), "start", job_id, "rollback",
+                   PUBLIC_URL, str(runner)]
+        started = subprocess.run(command, env=self._environment(), text=True, capture_output=True)
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        status_command = ["bash", str(self.root / ".deploy-state" / "jobs" / job_id / "job.sh"),
+                          "status", job_id]
+        status = None
+        for _ in range(200):
+            status = subprocess.run(status_command, env=self._environment(), text=True,
+                                    capture_output=True)
+            if status.stdout.strip().startswith("EXIT:"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(status.stdout.strip(), f"EXIT:{exit_code}", status.stdout + status.stderr)
+        return (self.root / ".deploy-state" / "jobs" / job_id / "output.log").read_text()
+
+    @unittest.skipUnless(pathlib.Path("/proc/self/cmdline").is_file(), "durable jobs require Linux /proc")
+    def test_successful_operation_retention_keeps_rollback_images_and_state(self):
+        runner = self._write_retention_fixture()
+        output = self._run_retention_job(runner, 0)
+        images = {image["id"][-1] for image in
+                  json.loads((self.root / ".mock-images.json").read_text())}
+        # Current, digest-only previous, image used by a stopped container,
+        # unrelated, current Caddy pin, and untagged non-release images stay.
+        self.assertEqual(images, {"1", "2", "4", "5", "6", "8"}, output)
+        self.assertFalse(any("prune" in line for line in self._commands()))
+        self.assertFalse(any("--filter dangling" in line and " image " in line
+                             for line in self._commands()))
+        self.assertEqual(json.loads((self.root / ".mock-volumes.json").read_text()),
+                         ["foodbox_caddy_data", "named-dangling"])
+        backups = sorted(path.name for path in (self.root / "backups").iterdir())
+        self.assertEqual(backups, ["db-20260102T000000Z-1", "db-20260103T000000Z-1",
+                                   "db-20260104T000000Z-1", "db-20260105T000000Z-1",
+                                   "db-20260106T000000Z-1", "rejected-db-20260101T000000Z-1"])
+        self.assertEqual(len(list((self.root / ".deploy-state" / "preflight-backups").iterdir())), 5)
+        self.assertEqual(sorted(path.name for path in
+                                (self.root / ".deploy-state" / "releases").iterdir()),
+                         ["release-previous"])
+        jobs = sorted(path.name for path in (self.root / ".deploy-state" / "jobs").iterdir()
+                      if path.name.startswith("deploy-old-"))
+        self.assertEqual(jobs, [f"deploy-old-{index:02d}" for index in range(2, 12)])
+        self.assertTrue((self.root / ".deploy-state" / "jobs" / "rollback-retention-0").is_dir())
+
+    @unittest.skipUnless(pathlib.Path("/proc/self/cmdline").is_file(), "durable jobs require Linux /proc")
+    def test_failed_operation_skips_retention(self):
+        runner = self._write_retention_fixture()
+        before_images = (self.root / ".mock-images.json").read_text()
+        self._run_retention_job(runner, 10)
+        self.assertEqual((self.root / ".mock-images.json").read_text(), before_images)
+        self.assertEqual(len(list((self.root / "backups").glob("db-*"))), 7)
+        self.assertEqual(len(list((self.root / ".deploy-state" / "releases").iterdir())), 3)
+        self.assertFalse(any(" rm " in line for line in self._commands() if line.startswith("docker")))
+
+    def test_writer_lock_is_not_snapshotted_validated_or_replaced(self):
+        lock = self.root / "db" / ".writer.lock"
+        lock.write_bytes(b"")
+        inode = lock.stat().st_ino
+        backups = self.root / "backups"
+        backups.mkdir()
+        snapshot = subprocess.check_output([
+            "python3", str(REPOSITORY / "scripts" / "db_snapshot.py"),
+            str(self.root / "db"), str(backups), str(os.getuid()), str(os.getgid()),
+        ], text=True).strip()
+        self.assertFalse((pathlib.Path(snapshot) / ".writer.lock").exists())
+        self.assertNotIn(".writer.lock", (pathlib.Path(snapshot) / "manifest.json").read_text())
+        (self.root / "db" / "db.json").write_text("[]", encoding="utf-8")
+        subprocess.run([
+            "python3", str(REPOSITORY / "scripts" / "db_restore.py"), snapshot,
+            str(self.root / "db"), str(backups),
+        ], check=True, capture_output=True)
+        subprocess.run([
+            "python3", str(REPOSITORY / "scripts" / "db_validate.py"), "--exact", snapshot,
+            str(self.root / "db"),
+        ], check=True)
+        self.assertEqual(lock.stat().st_ino, inode)
+        self.assertEqual(json.loads((self.root / "db" / "db.json").read_text()), VALID_DATABASE)
 
     def test_successful_deploy_cleanup_failure_exits_11(self):
         result = self._run_deploy(MOCK_CLEANUP_FAIL=True)

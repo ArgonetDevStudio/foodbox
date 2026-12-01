@@ -32,7 +32,8 @@ For 이소도시락 menu originals and operation-ready JSON (식단표 원본·�
   static-file server; automation uses Go 1.26.11 and `go.mod` permits Go 1.26+
 - `front/`: Svelte 5 UI, compiled into the Go container image
 - `deploy/Caddyfile`: public HTTP/HTTPS edge and automatic certificates
-- `docker-compose.yml`: one non-root Go app and one Caddy instance
+- `docker-compose.yml`: `app-blue`/`app-green` non-root Go release slots and
+  one Caddy instance
 - `.github/workflows/`: CI, immutable GHCR digest deployment, manual rollback
 
 ## Behavior contracts
@@ -46,10 +47,13 @@ Treat externally visible API, persistence, OCR, and Slack behavior as stable.
   strings, validity is `isValid`, `/api/menu` is newest first, and empty lists
   are `[]`, never `null`.
 - New menus are valid only with at least three items.
-- Slack channel, username, `:bento:` icon, Korean weekday, bullets, whitespace,
-  and full message bytes are contract-tested.
+- Slack channel, username, `:bento:` icon, Korean weekday, the
+  `아르고넷 점심 메뉴` header, bullets, whitespace, and full message bytes are
+  contract-tested.
 - Notifications run at 09:00 Asia/Seoul. Preserve weekend/invalid skips,
   non-last-Wednesday `데니스델리 🥗`, and last-Wednesday `외식 🍽`.
+- Menu API objects always include `lunchPlan` (string or `null`) from
+  `domain.LunchPlan`, the single Wednesday rule shared with Slack.
 - Startup refresh and notification never overlap. A tick during refresh is
   queued; a process starting at or after 09:00 schedules the next day rather
   than backfilling.
@@ -103,9 +107,14 @@ results; do not claim checks that were not run.
 - Never log configuration structs, credential-bearing URLs, or secret values.
   Clova and Slack require HTTPS, must not follow redirects, and need bounded
   requests, responses, and timeouts.
-- Only one app replica may own the file database. Preserve `db/`, backups,
+- Only the holder of the `db/.writer.lock` flock may write the file database;
+  other replicas are read-only standbys without crawl, scheduler, or Slack work.
+  Deployments overlap slots only through that lock, never hand it over between
+  08:55 and 09:05 Asia/Seoul, never create it as root, and never remove
+  containers through Compose orphan semantics. Preserve `db/`, backups,
   `.env`, `.deploy.env`, and Caddy volumes. Never run `docker compose down -v`
-  in production.
+  in production, and never `docker image prune` on the VM: digest-only release
+  images look dangling.
 - Normal deployment builds nothing on the VM. It pulls an immutable digest,
   backs up the DB, and waits for local and public HTTPS health. On failure it
   restores a verified starting Go release, or restores DB/config and remains

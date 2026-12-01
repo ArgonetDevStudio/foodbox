@@ -117,6 +117,8 @@ def validate(snapshot, current, exact=False):
         details = entry.stat(follow_symlinks=False)
         if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
             raise RuntimeError(f"live database contains unsafe entry: {entry.name}")
+        if entry.name == ".writer.lock":
+            continue
         if entry.name.startswith(transient_prefixes):
             transient_found = True
             continue

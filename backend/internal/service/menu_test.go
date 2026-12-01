@@ -180,6 +180,15 @@ func TestReadySupportsRepositoriesWithoutWriteCapability(t *testing.T) {
 	}
 }
 
+func TestReadyFailsWhileReadinessCheckFails(t *testing.T) {
+	lockError := errors.New("open database writer lock: permission denied")
+	service := NewMenuService(newMemoryRepository(), nil, nil, nil, nil,
+		WithReadinessCheck(func() error { return lockError }))
+	if err := service.Ready(context.Background()); !errors.Is(err, lockError) {
+		t.Fatalf("ready = %v, want readiness check error", err)
+	}
+}
+
 func TestReadyChecksPersistedImageHashMetadata(t *testing.T) {
 	metadataError := errors.New("corrupt metadata JSON")
 	hashes := &memoryHashStore{loadErr: metadataError}

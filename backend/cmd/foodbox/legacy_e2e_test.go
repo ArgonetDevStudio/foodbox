@@ -48,9 +48,10 @@ type acceptanceDiskMenu struct {
 }
 
 type acceptanceAPIMenu struct {
-	Date    string   `json:"date"`
-	Menus   []string `json:"menus"`
-	IsValid bool     `json:"isValid"`
+	Date      string   `json:"date"`
+	Menus     []string `json:"menus"`
+	IsValid   bool     `json:"isValid"`
+	LunchPlan *string  `json:"lunchPlan"`
 }
 
 type acceptanceEnvelope struct {
@@ -187,7 +188,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true}}`+"\n")
 
 	response = acceptanceRequest(t, application.URL, http.MethodGet, "/api/menu", "")
-	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":[{"date":"2026-05-01","menus":["legacy soup","legacy main","legacy side"],"isValid":true}]}`+"\n")
+	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":[{"date":"2026-05-01","menus":["legacy soup","legacy main","legacy side"],"isValid":true,"lunchPlan":null}]}`+"\n")
 
 	response = acceptanceRequest(t, application.URL, http.MethodGet, "/calendar", "")
 	acceptanceAssertResponse(t, response, http.StatusOK, "<!doctype html><title>foodbox acceptance</title>")
@@ -211,12 +212,12 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	acceptanceAssertResponse(t, response, http.StatusOK, string(expectedAPI))
 
 	response = acceptanceRequest(t, application.URL, http.MethodGet, "/api/menu/today", "")
-	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"date":"2026-12-17","menus":["미역국","제육볶음","도토리묵/양념장","도라지초무침","맛살볶음","오복지무침","꼬마김치"],"isValid":true}}`+"\n")
+	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"date":"2026-12-17","menus":["미역국","제육볶음","도토리묵/양념장","도라지초무침","맛살볶음","오복지무침","꼬마김치"],"isValid":true,"lunchPlan":null}}`+"\n")
 
 	response = acceptanceRequest(t, application.URL, http.MethodPost, "/api/slack/notify", acceptanceAdminToken)
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":true}`+"\n")
 	slackRequest := acceptanceReceive(t, slackRequests, "Slack request")
-	wantSlackBody := []byte(`{"channel":"#lunch","username":"점심봇","text":"\u003c2026-12-17 목요일\u003e 점심 메뉴\n• 미역국\n• 제육볶음\n• 도토리묵/양념장\n• 도라지초무침\n• 맛살볶음\n• 오복지무침\n• 꼬마김치","icon_emoji":":bento:"}`)
+	wantSlackBody := []byte(`{"channel":"#lunch","username":"점심봇","text":"\u003c2026-12-17 목요일\u003e 아르고넷 점심 메뉴\n• 미역국\n• 제육볶음\n• 도토리묵/양념장\n• 도라지초무침\n• 맛살볶음\n• 오복지무침\n• 꼬마김치","icon_emoji":":bento:"}`)
 	if slackRequest.Method != http.MethodPost || slackRequest.Path != "/services/T000/B000/acceptance-secret" ||
 		slackRequest.ContentType != "application/json" || !bytes.Equal(slackRequest.Body, wantSlackBody) {
 		t.Fatalf("unexpected Slack request: method=%s path=%s content-type=%s\ngot:  %s\nwant: %s", slackRequest.Method, slackRequest.Path, slackRequest.ContentType, slackRequest.Body, wantSlackBody)
@@ -389,12 +390,21 @@ func acceptanceExpectedMenus(t *testing.T, golden []acceptanceGoldenMenu) ([]byt
 	}
 	diskJSON = append(diskJSON, '\n')
 
+	denisDeli, eatingOut := "데니스델리 🥗", "외식 🍽"
+	lunchPlans := map[string]*string{
+		"2026-12-02": &denisDeli,
+		"2026-12-09": &denisDeli,
+		"2026-12-16": &denisDeli,
+		"2026-12-23": &denisDeli,
+		"2026-12-30": &eatingOut,
+	}
 	apiMenus := make([]acceptanceAPIMenu, 0, len(disk))
 	for index := len(golden) - 1; index >= 0; index-- {
 		apiMenus = append(apiMenus, acceptanceAPIMenu{
-			Date:    golden[index].Date,
-			Menus:   golden[index].Menus,
-			IsValid: golden[index].Valid,
+			Date:      golden[index].Date,
+			Menus:     golden[index].Menus,
+			IsValid:   golden[index].Valid,
+			LunchPlan: lunchPlans[golden[index].Date],
 		})
 	}
 	apiMenus = append(apiMenus, acceptanceAPIMenu{

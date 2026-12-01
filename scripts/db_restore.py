@@ -9,6 +9,11 @@ import sys
 import tempfile
 
 
+# The application's flock target is left in place so a restore never splits
+# the single-writer election.
+WRITER_LOCK = ".writer.lock"
+
+
 def safe_filename(name):
     return isinstance(name, str) and name not in {"", ".", ".."} and \
         os.path.basename(name) == name and len(os.fsencode(name)) <= 255 and \
@@ -93,6 +98,8 @@ def restore(snapshot, destination, backups):
 
     current = {}
     for entry in os.scandir(destination):
+        if entry.name == WRITER_LOCK and entry.is_file(follow_symlinks=False):
+            continue
         if not safe_filename(entry.name):
             raise RuntimeError("live database contains an unsafe filename")
         details = entry.stat(follow_symlinks=False)
@@ -133,7 +140,7 @@ def restore(snapshot, destination, backups):
         fsync_directory(destination)
         fsync_directory(backups)
 
-        restored = sorted(entry.name for entry in os.scandir(destination))
+        restored = sorted(entry.name for entry in os.scandir(destination) if entry.name != WRITER_LOCK)
         if restored != sorted(expected):
             raise RuntimeError("restored database file set differs from snapshot")
         for name, item in expected.items():

@@ -74,7 +74,9 @@ class CaddyTests(unittest.TestCase):
                             status = response.status
                     except urllib.error.HTTPError as error:
                         status = error.code
-                    except urllib.error.URLError:
+                    except (urllib.error.URLError, ConnectionError):
+                        # Docker publishes the port before Caddy listens and
+                        # resets connections accepted in between.
                         time.sleep(0.1)
                         continue
                     break

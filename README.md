@@ -1,7 +1,7 @@
 # Foodbox
 
-Foodbox downloads the current month's Eisodosirak lunch menu PDF from
-`https://eisodosirak.gabia.io/index.php?page=menu`, reads the menu from the
+Foodbox powers the 아르고넷 점심 메뉴 calendar. It downloads the current month's
+lunch menu PDF from the vendor page in `crawler.MenuPageURL`, reads the menu from the
 PDF's first-page text layer, falls back to Naver Clova OCR of that page rendered
 at 100 DPI when the text yields no valid menu, keeps the result in a file
 database, renders a Svelte calendar, and sends daily Slack notifications. The
@@ -173,11 +173,13 @@ curl --fail --request POST http://127.0.0.1:8080/api/menu/manual \
 
 Production Compose exposes the app port only to the Compose network, and the
 public Caddy edge intentionally blocks this management route. Run the same
-request inside the app container instead:
+request inside the running release slot, which holds the database writer lock;
+a standby slot answers `503 WRITER_STANDBY`:
 
 ```bash
 ADMIN_TOKEN_VALUE='replace-with-server-admin-token'
-docker compose --env-file .deploy.env exec -T app wget -qO- \
+APP_SLOT=$(docker compose --env-file .deploy.env ps --status running --services | grep '^app-')
+docker compose --env-file .deploy.env exec -T "$APP_SLOT" wget -qO- \
   --header="Authorization: Bearer ${ADMIN_TOKEN_VALUE}" \
   --header='Content-Type: application/json' \
   --post-data='{"date":"2026-10-01","menus":["콩나물국","갈비찜","미역줄기볶음","무생채나물무침","콩조림","아삭이장무침","꼬마김치"]}' \
@@ -187,6 +189,12 @@ docker compose --env-file .deploy.env exec -T app wget -qO- \
 The date must be a valid `YYYY-MM-DD` value and `menus` must contain at least
 three non-empty strings. Repeating a date replaces only that date; existing
 dates remain unchanged.
+
+Each menu object is `{date,menus,isValid,lunchPlan}`. `lunchPlan` is always
+present: on a valid Wednesday menu it is the Slack replacement text
+(`데니스델리 🥗`, or `외식 🍽` on the month's last Wednesday), otherwise `null`.
+The calendar shows it in place of `menus`. The rule lives only in
+`domain.LunchPlan`, which the Slack notifier also uses.
 
 Responses use the `{status,error,data}` envelope and the menu fields consumed by
 the frontend. Error responses use the corresponding HTTP status. The
@@ -204,12 +212,16 @@ All state-changing management routes require `POST`.
   restarts. A matching hash is skipped only while the
   database still contains today's menu, so missing state can repair itself.
 - Writes use a unique temporary file, file and directory sync, and atomic
-  replacement. Only one application instance may own the volume.
+  replacement. Only the process holding the exclusive `flock` on
+  `.writer.lock` in the database directory writes; any other instance sharing
+  the volume is a read-only standby until it acquires the lock.
 - Startup refresh runs after the HTTP server becomes ready and does not block
   readiness on vendor or Clova availability.
 - Slack notification runs once daily at 09:00 Seoul time. Startup refresh and
   daily notification cannot overlap; a 09:00 tick during refresh is queued and
   sent after refresh completes.
+- Slack text starts with `<YYYY-MM-DD 요일> 아르고넷 점심 메뉴` followed by one
+  `• ` bullet per menu item (or the Wednesday `lunchPlan`).
 
 ## CI/CD
 
@@ -224,8 +236,10 @@ All state-changing management routes require `POST`.
 
 The Oracle VM never runs Go, Node, or Docker image builds during normal
 deployment. It pulls an immutable digest, backs up the file database, starts the
-stack, and accepts the release only after Compose health checks and the public
-HTTPS health check succeed.
+new release in the idle `app-blue`/`app-green` slot as a standby, hands over the
+writer lock outside 08:55-09:05 Asia/Seoul so the daily Slack notification is
+never skipped, and accepts the release only after Compose health checks and the
+public HTTPS health check succeed.
 
 Application credentials are never sent by the workflow. They remain in the
 Oracle VM's protected `.env`. The GitHub `production` Environment contains only

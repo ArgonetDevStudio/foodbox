@@ -505,10 +505,15 @@ func newMenuResponse(menu domain.Menu) menuResponse {
 	if items == nil {
 		items = []string{}
 	}
+	var lunchPlan *string
+	if plan, ok := domain.LunchPlan(menu.Date, menu.Valid); ok {
+		lunchPlan = &plan
+	}
 	return menuResponse{
-		Date:    menu.Date.String(),
-		Menus:   items,
-		IsValid: menu.Valid,
+		Date:      menu.Date.String(),
+		Menus:     items,
+		IsValid:   menu.Valid,
+		LunchPlan: lunchPlan,
 	}
 }
 
@@ -524,9 +529,10 @@ type errorResponse struct {
 }
 
 type menuResponse struct {
-	Date    string   `json:"date"`
-	Menus   []string `json:"menus"`
-	IsValid bool     `json:"isValid"`
+	Date      string   `json:"date"`
+	Menus     []string `json:"menus"`
+	IsValid   bool     `json:"isValid"`
+	LunchPlan *string  `json:"lunchPlan"`
 }
 
 type requestError struct {

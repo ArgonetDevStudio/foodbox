@@ -14,7 +14,7 @@ import (
 )
 
 func TestLegacyContractSendUsesExactWebhookPathHeadersAndPayload(t *testing.T) {
-	wantBody := []byte(`{"channel":"#foodbox","username":"점심봇","text":"\u003c2026-07-27 월요일\u003e 점심 메뉴\n• 김치찌개\n• 제육볶음","icon_emoji":":bento:"}`)
+	wantBody := []byte(`{"channel":"#foodbox","username":"점심봇","text":"\u003c2026-07-27 월요일\u003e 아르고넷 점심 메뉴\n• 김치찌개\n• 제육볶음","icon_emoji":":bento:"}`)
 	requests := make(chan []byte, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost {
@@ -49,7 +49,7 @@ func TestLegacyContractSendUsesExactWebhookPathHeadersAndPayload(t *testing.T) {
 	message := Message{
 		Channel:   " foodbox ",
 		Username:  "점심봇",
-		Text:      "<2026-07-27 월요일> 점심 메뉴\n• 김치찌개\n• 제육볶음",
+		Text:      "<2026-07-27 월요일> 아르고넷 점심 메뉴\n• 김치찌개\n• 제육볶음",
 		IconEmoji: ":bento:",
 	}
 	if err := client.Send(context.Background(), message); err != nil {

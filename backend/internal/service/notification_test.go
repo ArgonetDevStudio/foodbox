@@ -78,7 +78,7 @@ func TestNotifyCreatesExactRegularSlackMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "<2024-11-08 금요일> 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"
+	want := "<2024-11-08 금요일> 아르고넷 점심 메뉴\n• 김치찌개\n• 된장찌개\n• 제육볶음"
 	if result.Status != NotificationSent || len(sender.messages) != 1 || sender.messages[0].Text != want {
 		t.Fatalf("result=%+v messages=%+v", result, sender.messages)
 	}
@@ -93,8 +93,8 @@ func TestNotifyWednesdayMessages(t *testing.T) {
 		date domain.LocalDate
 		text string
 	}{
-		{name: "non-last Wednesday is salad day", date: domain.LocalDate{Year: 2025, Month: 4, Day: 23}, text: "<2025-04-23 수요일> 점심 메뉴\n• 데니스델리 🥗"},
-		{name: "last Wednesday is eating-out day", date: domain.LocalDate{Year: 2025, Month: 4, Day: 30}, text: "<2025-04-30 수요일> 점심 메뉴\n• 외식 🍽"},
+		{name: "non-last Wednesday is salad day", date: domain.LocalDate{Year: 2025, Month: 4, Day: 23}, text: "<2025-04-23 수요일> 아르고넷 점심 메뉴\n• 데니스델리 🥗"},
+		{name: "last Wednesday is eating-out day", date: domain.LocalDate{Year: 2025, Month: 4, Day: 30}, text: "<2025-04-30 수요일> 아르고넷 점심 메뉴\n• 외식 🍽"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -150,23 +150,5 @@ func TestNotifyPropagatesProviderAndSenderErrors(t *testing.T) {
 	service = NewNotificationService(provider, sender, NotificationConfig{}, WithNotificationDateClock(func() domain.LocalDate { return today }))
 	if _, err := service.Notify(context.Background(), NotifyOptions{}); !errors.Is(err, senderError) {
 		t.Fatalf("sender error = %v", err)
-	}
-}
-
-func TestWednesdayClassificationAcrossMonthLengths(t *testing.T) {
-	tests := []struct {
-		date domain.LocalDate
-		last bool
-	}{
-		{date: domain.LocalDate{Year: 2026, Month: 2, Day: 18}, last: false},
-		{date: domain.LocalDate{Year: 2026, Month: 2, Day: 25}, last: true},
-		{date: domain.LocalDate{Year: 2024, Month: 2, Day: 28}, last: true},
-		{date: domain.LocalDate{Year: 2025, Month: 4, Day: 23}, last: false},
-		{date: domain.LocalDate{Year: 2025, Month: 4, Day: 30}, last: true},
-	}
-	for _, test := range tests {
-		if got := isLastWednesday(test.date); got != test.last {
-			t.Errorf("isLastWednesday(%s) = %v, want %v", formatDate(test.date), got, test.last)
-		}
 	}
 }

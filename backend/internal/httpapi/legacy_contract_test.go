@@ -45,9 +45,9 @@ func TestLegacyContractMenuCollection(t *testing.T) {
 		"status": 200,
 		"error": null,
 		"data": [
-			{"date":"2026-07-27","menus":["new one","new two","new three","new four"],"isValid":true},
-			{"date":"2026-07-25","menus":["two items","are invalid"],"isValid":false},
-			{"date":"2025-12-31","menus":["old one","old two","old three"],"isValid":true}
+			{"date":"2026-07-27","menus":["new one","new two","new three","new four"],"isValid":true,"lunchPlan":null},
+			{"date":"2026-07-25","menus":["two items","are invalid"],"isValid":false,"lunchPlan":null},
+			{"date":"2025-12-31","menus":["old one","old two","old three"],"isValid":true,"lunchPlan":"외식 🍽"}
 		]
 	}`))
 	assertMenuResponseKeys(t, response.Body.Bytes(), 3)
@@ -83,7 +83,7 @@ func TestLegacyContractTodayOnWeekday(t *testing.T) {
 	assertJSONEqual(t, response.Body.Bytes(), []byte(`{
 		"status":200,
 		"error":null,
-		"data":{"date":"2026-07-27","menus":["rice","soup","kimchi"],"isValid":true}
+		"data":{"date":"2026-07-27","menus":["rice","soup","kimchi"],"isValid":true,"lunchPlan":null}
 	}`))
 	assertMenuResponseKeys(t, response.Body.Bytes(), 1)
 }
@@ -102,8 +102,67 @@ func TestLegacyContractTodayOnWeekend(t *testing.T) {
 	assertJSONEqual(t, response.Body.Bytes(), []byte(`{
 		"status":200,
 		"error":null,
-		"data":{"date":"2026-07-26","menus":["주말에는 도시락이 없습니다."],"isValid":false}
+		"data":{"date":"2026-07-26","menus":["주말에는 도시락이 없습니다."],"isValid":false,"lunchPlan":null}
 	}`))
+}
+
+// lunchPlan is an approved additive field: the Slack Wednesday replacement
+// for valid Wednesday menus, otherwise null.
+func TestMenuLunchPlanContract(t *testing.T) {
+	menus := []domain.Menu{
+		domain.NewMenu(mustContractDate(t, 2026, 12, 31), []string{"thu one", "thu two", "thu three"}),
+		domain.NewMenu(mustContractDate(t, 2026, 12, 30), []string{"last one", "last two", "last three"}),
+		domain.NewMenu(mustContractDate(t, 2026, 12, 23), []string{"fourth one", "fourth two", "fourth three"}),
+		domain.NewMenu(mustContractDate(t, 2026, 12, 16), []string{"holiday"}),
+		domain.NewMenu(mustContractDate(t, 2026, 12, 9), []string{"wed one", "wed two", "wed three"}),
+		domain.NewMenu(mustContractDate(t, 2026, 2, 25), []string{"feb one", "feb two", "feb three"}),
+		domain.NewMenu(mustContractDate(t, 2025, 4, 30), []string{"apr one", "apr two", "apr three"}),
+	}
+	handler := newTestHandler(t, Config{}, &fakeMenuService{
+		findAllFn: func(context.Context) ([]domain.Menu, error) {
+			return menus, nil
+		},
+	}, &fakeNotificationService{})
+	response := performContractRequest(handler, http.MethodGet, "/api/menu", "")
+
+	assertContractHTTP(t, response, http.StatusOK)
+	assertJSONEqual(t, response.Body.Bytes(), []byte(`{
+		"status": 200,
+		"error": null,
+		"data": [
+			{"date":"2026-12-31","menus":["thu one","thu two","thu three"],"isValid":true,"lunchPlan":null},
+			{"date":"2026-12-30","menus":["last one","last two","last three"],"isValid":true,"lunchPlan":"외식 🍽"},
+			{"date":"2026-12-23","menus":["fourth one","fourth two","fourth three"],"isValid":true,"lunchPlan":"데니스델리 🥗"},
+			{"date":"2026-12-16","menus":["holiday"],"isValid":false,"lunchPlan":null},
+			{"date":"2026-12-09","menus":["wed one","wed two","wed three"],"isValid":true,"lunchPlan":"데니스델리 🥗"},
+			{"date":"2026-02-25","menus":["feb one","feb two","feb three"],"isValid":true,"lunchPlan":"외식 🍽"},
+			{"date":"2025-04-30","menus":["apr one","apr two","apr three"],"isValid":true,"lunchPlan":"외식 🍽"}
+		]
+	}`))
+	assertMenuResponseKeys(t, response.Body.Bytes(), len(menus))
+}
+
+func TestTodayLunchPlanUsesSeoulDate(t *testing.T) {
+	seoul := time.FixedZone("Asia/Seoul", 9*60*60)
+	handler := newTestHandler(t, Config{
+		Location: seoul,
+		Now: func() time.Time {
+			return time.Date(2026, time.December, 29, 15, 30, 0, 0, time.UTC)
+		},
+	}, &fakeMenuService{
+		todayFn: func(_ context.Context, date domain.LocalDate) (domain.Menu, error) {
+			return domain.NewMenu(date, []string{"rice", "soup", "kimchi"}), nil
+		},
+	}, &fakeNotificationService{})
+	response := performContractRequest(handler, http.MethodGet, "/api/menu/today", "")
+
+	assertContractHTTP(t, response, http.StatusOK)
+	assertJSONEqual(t, response.Body.Bytes(), []byte(`{
+		"status":200,
+		"error":null,
+		"data":{"date":"2026-12-30","menus":["rice","soup","kimchi"],"isValid":true,"lunchPlan":"외식 🍽"}
+	}`))
+	assertMenuResponseKeys(t, response.Body.Bytes(), 1)
 }
 
 func TestLegacyContractTodayWhenMenuIsMissing(t *testing.T) {
@@ -317,8 +376,8 @@ func assertMenuResponseKeys(t *testing.T, body []byte, expectedMenus int) {
 		t.Fatalf("menu response count = %d, want %d", len(list), expectedMenus)
 	}
 	for index, item := range list {
-		if len(item) != 3 || item["date"] == nil || item["menus"] == nil || item["isValid"] == nil {
-			t.Fatalf("menu %d keys = %v, want exactly date, menus, isValid", index, item)
+		if len(item) != 4 || item["date"] == nil || item["menus"] == nil || item["isValid"] == nil || item["lunchPlan"] == nil {
+			t.Fatalf("menu %d keys = %v, want exactly date, menus, isValid, lunchPlan", index, item)
 		}
 		if item["valid"] != nil {
 			t.Fatalf("menu %d leaked persistence field valid", index)

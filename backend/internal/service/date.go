@@ -51,11 +51,3 @@ func formatDate(date domain.LocalDate) string {
 func koreanWeekday(date domain.LocalDate) string {
 	return [...]string{"일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"}[asTime(date).Weekday()]
 }
-
-func isLastWednesday(date domain.LocalDate) bool {
-	if asTime(date).Weekday() != time.Wednesday {
-		return false
-	}
-	lastDay := time.Date(date.Year, time.Month(date.Month)+1, 0, 0, 0, 0, 0, seoul).Day()
-	return lastDay-date.Day < 7
-}

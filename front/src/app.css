@@ -5,8 +5,9 @@
   --radius-sm: 12px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 
-  font-family: 'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont,
-    'Apple SD Gothic Neo', system-ui, 'Malgun Gothic', 'Segoe UI', Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR',
+    'Malgun Gothic', system-ui, 'Segoe UI', Roboto, sans-serif, 'Apple Color Emoji',
+    'Segoe UI Emoji', 'Noto Color Emoji';
   line-height: 1.5;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -42,6 +43,10 @@
   --sun: #e02424;
   --sat: #2563eb;
 
+  --plan-bg: #e9f8ef;
+  --plan-border: #a9e2c2;
+  --plan-text: #075c36;
+
   --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.04), 0 1px 3px rgba(16, 24, 40, 0.06);
   --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.06), 0 2px 6px rgba(16, 24, 40, 0.04);
   --shadow-lg: 0 24px 48px -12px rgba(16, 24, 40, 0.18);
@@ -73,6 +78,10 @@
 
   --sun: #ff8080;
   --sat: #6ea8ff;
+
+  --plan-bg: rgba(52, 211, 153, 0.14);
+  --plan-border: rgba(52, 211, 153, 0.38);
+  --plan-text: #93f0c4;
 
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-md: 0 6px 16px rgba(0, 0, 0, 0.45);
@@ -106,6 +115,10 @@
 
     --sun: #ff8080;
     --sat: #6ea8ff;
+
+    --plan-bg: rgba(52, 211, 153, 0.14);
+    --plan-border: rgba(52, 211, 153, 0.38);
+    --plan-text: #93f0c4;
 
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
     --shadow-md: 0 6px 16px rgba(0, 0, 0, 0.45);

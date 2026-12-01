@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/LooLookProject/foodbox/backend/internal/domain"
 )
 
 const processHelperEnvironment = "FOODBOX_PROCESS_ACCEPTANCE_HELPER"
@@ -161,9 +163,10 @@ type processDiskMenu struct {
 }
 
 type processAPIMenu struct {
-	Date    string   `json:"date"`
-	Menus   []string `json:"menus"`
-	IsValid bool     `json:"isValid"`
+	Date      string   `json:"date"`
+	Menus     []string `json:"menus"`
+	IsValid   bool     `json:"isValid"`
+	LunchPlan *string  `json:"lunchPlan"`
 }
 
 type processEnvelope struct {
@@ -185,10 +188,16 @@ func processMenuResponse(t *testing.T, database []processDiskMenu) string {
 	menus := make([]processAPIMenu, 0, len(database))
 	for index := len(database) - 1; index >= 0; index-- {
 		menu := database[index]
+		var lunchPlan *string
+		date := domain.LocalDate{Year: menu.Date[0], Month: menu.Date[1], Day: menu.Date[2]}
+		if plan, ok := domain.LunchPlan(date, menu.Valid); ok {
+			lunchPlan = &plan
+		}
 		menus = append(menus, processAPIMenu{
-			Date:    fmt.Sprintf("%04d-%02d-%02d", menu.Date[0], menu.Date[1], menu.Date[2]),
-			Menus:   menu.Menus,
-			IsValid: menu.Valid,
+			Date:      fmt.Sprintf("%04d-%02d-%02d", menu.Date[0], menu.Date[1], menu.Date[2]),
+			Menus:     menu.Menus,
+			IsValid:   menu.Valid,
+			LunchPlan: lunchPlan,
 		})
 	}
 	encoded, err := json.Marshal(processEnvelope{Status: http.StatusOK, Data: menus})
