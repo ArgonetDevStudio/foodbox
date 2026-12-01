@@ -386,7 +386,8 @@ class OperationTests(unittest.TestCase):
                 print("503", end="")
                 raise SystemExit(0)
             if url.endswith("/healthz"):
-                body = {"status": 200, "error": None, "data": {"ready": True}}
+                health = json.loads(os.environ.get("MOCK_HEALTH_DATA", '{"ready": true}'))
+                body = {"status": 200, "error": None, "data": health}
                 output.write_text(json.dumps(body, separators=(",", ":")), encoding="utf-8")
             elif url.endswith("/api/menu"):
                 rows = json.loads((root / "db" / "db.json").read_text(encoding="utf-8"))
@@ -608,6 +609,18 @@ class OperationTests(unittest.TestCase):
     def test_deploy_accepts_lunch_plan_api_field(self):
         result = self._run_deploy(MOCK_API_LUNCH_PLAN="valid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_deploy_accepts_build_version_in_health(self):
+        result = self._run_deploy(MOCK_HEALTH_DATA='{"ready": true, "version": "0123abc"}')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_deploy_rejects_unready_versioned_health(self):
+        result = self._run_deploy(MOCK_HEALTH_DATA='{"ready": false, "version": "0123abc"}')
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+
+    def test_deploy_rejects_unknown_health_fields(self):
+        result = self._run_deploy(MOCK_HEALTH_DATA='{"ready": true, "detail": "x"}')
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
 
     def test_deploy_rejects_lunch_plan_on_invalid_menu(self):
         (self.root / "db" / "db.json").write_text(json.dumps(
@@ -846,6 +859,12 @@ class OperationTests(unittest.TestCase):
     def test_rollback_accepts_lunch_plan_api_field(self):
         _, previous_image = self._configure_rollback_release()
         result = self._run_rollback(MOCK_API_LUNCH_PLAN="valid")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"FOODBOX_IMAGE={previous_image}", (self.root / ".deploy.env").read_text())
+
+    def test_rollback_accepts_build_version_in_health(self):
+        _, previous_image = self._configure_rollback_release()
+        result = self._run_rollback(MOCK_HEALTH_DATA='{"ready": true, "version": "0123abc"}')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"FOODBOX_IMAGE={previous_image}", (self.root / ".deploy.env").read_text())
 

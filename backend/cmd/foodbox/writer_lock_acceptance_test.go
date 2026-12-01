@@ -139,7 +139,7 @@ func TestTwoProcessesShareOneWriterAndStandbyPromotesAfterCrash(t *testing.T) {
 	}
 
 	assertProcessResponse(t, standby.baseURL+"/healthz", http.StatusOK,
-		`{"status":200,"error":null,"data":{"ready":true}}`+"\n")
+		`{"status":200,"error":null,"data":{"ready":true,"version":"dev"}}`+"\n")
 	standbyMenus := processMenuResponse(t, database)
 	if !strings.Contains(standbyMenus, `"date":"2026-01-07","menus":["wednesday soup","wednesday main","wednesday side"],"isValid":true,"lunchPlan":"데니스델리 🥗"`) {
 		t.Fatalf("expected standby menus to carry the Wednesday lunch plan: %s", standbyMenus)

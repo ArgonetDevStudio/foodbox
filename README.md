@@ -142,7 +142,7 @@ Public routes:
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `GET` | `/healthz` | Verify that the file store is readable and writable |
+| `GET` | `/healthz` | Verify that the file store is readable and writable; `data.version` is the build's commit SHA (`dev` unless built with `--build-arg FOODBOX_VERSION=<sha>`) |
 | `GET` | `/api/menu` | Return all menus, newest first |
 | `GET` | `/api/menu/today` | Return today's menu |
 

@@ -22,6 +22,7 @@ const (
 	defaultMaxUploadBytes  = int64(10 << 20)
 	defaultRequestTimeout  = 30 * time.Second
 	multipartOverheadLimit = int64(1 << 20)
+	defaultVersion         = "dev"
 )
 
 // MenuService is the application boundary used by the HTTP transport. It is
@@ -42,6 +43,7 @@ type NotificationService interface {
 
 type Config struct {
 	AdminToken     string
+	Version        string
 	StaticDir      string
 	TempDir        string
 	Location       *time.Location
@@ -55,6 +57,7 @@ type handler struct {
 	menus         MenuService
 	notifications NotificationService
 	adminToken    string
+	version       string
 	tempDir       string
 	location      *time.Location
 	maxUploadSize int64
@@ -91,11 +94,15 @@ func NewHandler(config Config, menus MenuService, notifications NotificationServ
 	if config.Logger == nil {
 		config.Logger = slog.Default()
 	}
+	if config.Version == "" {
+		config.Version = defaultVersion
+	}
 
 	h := &handler{
 		menus:         menus,
 		notifications: notifications,
 		adminToken:    config.AdminToken,
+		version:       config.Version,
 		tempDir:       config.TempDir,
 		location:      config.Location,
 		maxUploadSize: config.MaxUploadSize,
@@ -150,7 +157,12 @@ func (h *handler) health(response http.ResponseWriter, request *http.Request) {
 		h.writeError(response, http.StatusServiceUnavailable, "NOT_READY", "database is not ready")
 		return
 	}
-	h.writeSuccess(response, http.StatusOK, map[string]bool{"ready": true})
+	h.writeSuccess(response, http.StatusOK, healthResponse{Ready: true, Version: h.version})
+}
+
+type healthResponse struct {
+	Ready   bool   `json:"ready"`
+	Version string `json:"version"`
 }
 
 func (h *handler) findAll(response http.ResponseWriter, request *http.Request) {

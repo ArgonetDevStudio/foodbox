@@ -118,7 +118,7 @@ func TestProductionProcessLoadsEnvironmentServesAndShutsDown(t *testing.T) {
 	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
 	waitForProcessReady(t, baseURL, waitResult, &output)
 	assertProcessResponse(t, baseURL+"/healthz", http.StatusOK,
-		`{"status":200,"error":null,"data":{"ready":true}}`+"\n")
+		`{"status":200,"error":null,"data":{"ready":true,"version":"dev"}}`+"\n")
 	assertProcessResponse(t, baseURL+"/api/menu", http.StatusOK, processMenuResponse(t, database))
 	assertProcessResponse(t, baseURL+"/calendar", http.StatusOK, string(index))
 

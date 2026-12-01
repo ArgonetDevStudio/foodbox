@@ -205,6 +205,8 @@ The detached operation reports these final results:
 
 - `/healthz` remains public and is also used by Caddy for active upstream health
   checks. It must be fast and must not call Slack, Clova, or the menu vendor.
+  Its `data.version` is the release commit SHA, so during an overlapping
+  cutover each response shows which slot's release served it.
 - `/api/crawl`, `/api/upload`, `/api/menu/manual`, and `/api/slack/notify` are intentionally returned
   as 404 at the public edge. Run equivalent administrative operations from the
   server or add application-level authentication before exposing them.

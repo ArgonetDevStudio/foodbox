@@ -122,3 +122,9 @@ func TestStandbyHealthIsReadyOnlyWhileLockIsContended(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildVersionDefaultsToDevWithoutLinkerFlags(t *testing.T) {
+	if version != "dev" {
+		t.Fatalf("version = %q, want %q for builds without -ldflags -X main.version", version, "dev")
+	}
+}

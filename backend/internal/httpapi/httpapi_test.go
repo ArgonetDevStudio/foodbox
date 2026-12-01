@@ -143,7 +143,17 @@ func TestHealthChecksOnlyServiceReadiness(t *testing.T) {
 		if response.Code != http.StatusOK {
 			t.Fatalf("status = %d: %s", response.Code, response.Body.String())
 		}
-		assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"ready":true}}`))
+		assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"ready":true,"version":"dev"}}`))
+	})
+
+	t.Run("reports build version", func(t *testing.T) {
+		handler := newTestHandler(t, Config{Version: "0123456789abcdef"}, &fakeMenuService{}, &fakeNotificationService{})
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", response.Code, response.Body.String())
+		}
+		assertJSONEqual(t, response.Body.Bytes(), []byte(`{"status":200,"error":null,"data":{"ready":true,"version":"0123456789abcdef"}}`))
 	})
 
 	t.Run("database not ready", func(t *testing.T) {

@@ -24,10 +24,11 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
 COPY backend/ ./
+ARG FOODBOX_VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-    go build -trimpath -ldflags="-s -w" -o /out/foodbox ./cmd/foodbox
+    go build -trimpath -ldflags="-s -w -X main.version=${FOODBOX_VERSION}" -o /out/foodbox ./cmd/foodbox
 
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS runtime
