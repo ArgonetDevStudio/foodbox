@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS runtime
 
-RUN apk add --no-cache ca-certificates tzdata \
+RUN apk add --no-cache ca-certificates poppler-utils tzdata \
     && addgroup -S -g 10001 foodbox \
     && adduser -S -D -H -u 10001 -G foodbox foodbox \
     && mkdir -p /app/static /data \

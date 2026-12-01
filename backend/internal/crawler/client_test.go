@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -33,27 +35,31 @@ func newCrawlerTLSServer(t *testing.T, handler http.Handler) (string, *http.Clie
 	return "https://" + host, &http.Client{Transport: transport}
 }
 
-func TestDownloadFindsCurrentMonthAndResolvesRelativeURLs(t *testing.T) {
-	jpeg := []byte{0xff, 0xd8, 0xff, 0x00, 0x01}
+const testPDF = "%PDF-1.7\nmenu"
+
+func menuPageHTML(pdfURL, title string) string {
+	return fmt.Sprintf(`<div class="month-switch"><h2>2026년 <strong>12월</strong> 식단표</h2></div>
+<div class="meal-document meal-document-pdf " data-pdf-menu data-pdf-url="%s" data-pdf-title="%s"></div>`, pdfURL, title)
+}
+
+func decemberClock() time.Time {
+	return time.Date(2026, time.December, 1, 9, 0, 0, 0, koreaLocation)
+}
+
+func TestDownloadFindsCurrentMonthPDFAndResolvesRelativeURL(t *testing.T) {
 	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/board/list":
-			_, _ = fmt.Fprint(w, `<div class="bbs-list">
-				<a class="aline" href="/board/old">2026년 06월 식단표</a>
-				<a class="aline" href="detail/current">2026년 07월 식단표 안내</a>
-			</div>`)
-		case "/board/detail/current":
-			_, _ = fmt.Fprint(w, `<div id="bo_v_con"><img src="../../images/menu.jpg"></div>`)
-		case "/images/menu.jpg":
-			_, _ = w.Write(jpeg)
+		switch r.URL.RequestURI() {
+		case "/index.php?page=menu":
+			_, _ = fmt.Fprint(w, menuPageHTML("meal-file.php?month=2026-12&amp;id=abc.pdf", "2026년 12월 식단표"))
+		case "/meal-file.php?month=2026-12&id=abc.pdf":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = fmt.Fprint(w, testPDF)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 
-	client, err := NewClient(serverURL+"/board/list", WithHTTPClient(httpClient), withClock(func() time.Time {
-		return time.Date(2026, 7, 25, 0, 0, 0, 0, time.UTC)
-	}))
+	client, err := NewClient(serverURL+"/index.php?page=menu", WithHTTPClient(httpClient), withClock(decemberClock))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,51 +72,28 @@ func TestDownloadFindsCurrentMonthAndResolvesRelativeURLs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != string(jpeg) {
-		t.Fatalf("downloaded %v", got)
+	if string(got) != testPDF {
+		t.Fatalf("downloaded %q", got)
+	}
+	if !strings.HasSuffix(path, ".pdf") {
+		t.Fatalf("temporary path %q does not use a PDF extension", path)
 	}
 }
 
-func TestDownloadFallsBackToAnchor(t *testing.T) {
+func TestDownloadRejectsOversizedPDFAndRemovesTemporaryFile(t *testing.T) {
 	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/list":
-			_, _ = fmt.Fprint(w, `<div class="bbs-list"><a class="aline" href="/detail">2026년 07월 식단표</a></div>`)
-		case "/detail":
-			_, _ = fmt.Fprint(w, `<div id="bo_v_con"><a href="/download/menu.png">download</a></div>`)
-		case "/download/menu.png":
-			_, _ = w.Write([]byte("image"))
+		case "/menu":
+			_, _ = fmt.Fprint(w, menuPageHTML("/meal-file.php?month=2026-12&amp;id=a.pdf", ""))
+		case "/meal-file.php":
+			_, _ = fmt.Fprint(w, "%PDF-1234")
 		}
 	}))
 
-	client, _ := NewClient(serverURL+"/list", WithHTTPClient(httpClient), withClock(func() time.Time {
-		return time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
-	}))
-	path, err := client.Download(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatalf("caller could not clean up temporary file: %v", err)
-	}
-}
-
-func TestDownloadRejectsOversizedImageAndRemovesTemporaryFile(t *testing.T) {
-	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/list":
-			_, _ = fmt.Fprint(w, `<div class="bbs-list"><a class="aline" href="/detail">2026년 07월 식단표</a></div>`)
-		case "/detail":
-			_, _ = fmt.Fprint(w, `<div id="bo_v_con"><img src="/large"></div>`)
-		case "/large":
-			_, _ = fmt.Fprint(w, "12345")
-		}
-	}))
-
-	client, _ := NewClient(serverURL+"/list",
+	client, _ := NewClient(serverURL+"/menu",
 		WithHTTPClient(httpClient),
-		withClock(func() time.Time { return time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC) }),
-		WithLimits(1024, 4),
+		withClock(decemberClock),
+		WithLimits(1024, 8),
 	)
 	path, err := client.Download(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
@@ -132,16 +115,76 @@ func TestDownloadRejectsOversizedHTML(t *testing.T) {
 	}
 }
 
-func TestDownloadRequiresCurrentMonthLink(t *testing.T) {
-	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, `<div class="bbs-list"><a class="aline" href="/detail">2026년 06월 식단표</a></div>`)
-	}))
+func TestDownloadRequiresCurrentMonthPDF(t *testing.T) {
+	tests := []struct {
+		name  string
+		page  string
+		error string
+	}{
+		{name: "previous month URL", page: menuPageHTML("/meal-file.php?month=2026-11&amp;id=a.pdf", ""), error: "menu PDF not found for 2026-12"},
+		{name: "next month URL", page: menuPageHTML("/meal-file.php?month=2027-01&amp;id=a.pdf", "2027년 1월 식단표"), error: "menu PDF not found for 2026-12"},
+		{name: "missing month", page: menuPageHTML("/meal-file.php?id=a.pdf", "2026년 12월 식단표"), error: "menu PDF not found for 2026-12"},
+		{name: "title mismatch", page: menuPageHTML("/meal-file.php?month=2026-12&amp;id=a.pdf", "2026년 11월 식단표"), error: "title does not match 2026-12"},
+		{name: "missing block", page: `<div class="meal-document" data-pdf-url="/meal-file.php?month=2026-12"></div>`, error: "does not contain a PDF menu"},
+		{name: "missing URL", page: `<div data-pdf-menu></div>`, error: "does not contain a PDF menu"},
+		{name: "duplicate block", page: menuPageHTML("/meal-file.php?month=2026-12&amp;id=a.pdf", "") + menuPageHTML("/meal-file.php?month=2026-12&amp;id=b.pdf", ""), error: "contains 2 PDF menus"},
+		{name: "unexpected path", page: menuPageHTML("/files/menu.pdf?month=2026-12", ""), error: "unexpected path"},
+		{name: "empty URL", page: menuPageHTML("", ""), error: "unexpected path"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var documentRequests atomic.Int32
+			serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/menu" {
+					documentRequests.Add(1)
+				}
+				_, _ = fmt.Fprint(w, test.page)
+			}))
 
-	client, _ := NewClient(serverURL, WithHTTPClient(httpClient), withClock(func() time.Time {
-		return time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
-	}))
-	if _, err := client.Download(context.Background()); err == nil {
-		t.Fatal("expected missing menu error")
+			client, _ := NewClient(serverURL+"/menu", WithHTTPClient(httpClient), withClock(decemberClock))
+			path, err := client.Download(context.Background())
+			if err == nil || path != "" || !strings.Contains(err.Error(), test.error) {
+				t.Fatalf("path = %q, error = %v, want %q", path, err, test.error)
+			}
+			if got := documentRequests.Load(); got != 0 {
+				t.Fatalf("document requests = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestDownloadRejectsNonPDFBody(t *testing.T) {
+	for _, body := range []string{"", "%PDF", "<html>not found</html>", "\xff\xd8\xff\xe0jpeg"} {
+		t.Run(fmt.Sprintf("%q", body), func(t *testing.T) {
+			temporaryDirectory := t.TempDir()
+			t.Setenv("TMPDIR", temporaryDirectory)
+			serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/menu" {
+					_, _ = fmt.Fprint(w, menuPageHTML("/meal-file.php?month=2026-12&amp;id=a.pdf", ""))
+					return
+				}
+				_, _ = fmt.Fprint(w, body)
+			}))
+			client, _ := NewClient(serverURL+"/menu", WithHTTPClient(httpClient), withClock(decemberClock))
+			path, err := client.Download(context.Background())
+			if err == nil || path != "" || !strings.Contains(err.Error(), "not a PDF") {
+				t.Fatalf("path = %q, error = %v", path, err)
+			}
+			remaining, _ := filepath.Glob(filepath.Join(temporaryDirectory, "foodbox-menu-*"))
+			if len(remaining) != 0 {
+				t.Fatalf("temporary files were not removed: %v", remaining)
+			}
+		})
+	}
+}
+
+func TestMenuPageURLIsAcceptedByNewClient(t *testing.T) {
+	client, err := NewClient(MenuPageURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := client.pageURL.String(); got != "https://eisodosirak.gabia.io/index.php?page=menu" {
+		t.Fatalf("page URL = %q", got)
 	}
 }
 
@@ -282,20 +325,20 @@ func TestDefaultClientDisablesProxyAndUsesPublicDestinationDialer(t *testing.T) 
 }
 
 func TestResolveURLAllowsOnlySameHTTPSOrigin(t *testing.T) {
-	client, err := NewClient("https://vendor.example.test/board/list")
+	client, err := NewClient("https://vendor.example.test/index.php?page=menu")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	allowed := []string{
-		"detail/current",
-		"/images/menu.jpg",
-		"https://vendor.example.test/download/menu.jpg",
-		"//vendor.example.test/assets/menu.jpg",
+		"meal-file.php?month=2026-12&id=a.pdf",
+		"/meal-file.php?month=2026-12",
+		"https://vendor.example.test/meal-file.php",
+		"//vendor.example.test/meal-file.php",
 	}
 	for _, reference := range allowed {
 		t.Run("allow_"+reference, func(t *testing.T) {
-			if _, err := client.resolveURL(client.listURL, reference); err != nil {
+			if _, err := client.resolveURL(client.pageURL, reference); err != nil {
 				t.Fatalf("resolveURL(%q): %v", reference, err)
 			}
 		})
@@ -311,7 +354,7 @@ func TestResolveURLAllowsOnlySameHTTPSOrigin(t *testing.T) {
 	}
 	for _, reference := range rejected {
 		t.Run("reject_"+reference, func(t *testing.T) {
-			_, err := client.resolveURL(client.listURL, reference)
+			_, err := client.resolveURL(client.pageURL, reference)
 			if err == nil {
 				t.Fatalf("resolveURL(%q) succeeded", reference)
 			}
@@ -323,24 +366,21 @@ func TestResolveURLAllowsOnlySameHTTPSOrigin(t *testing.T) {
 }
 
 func TestDownloadAllowsSameOriginRedirect(t *testing.T) {
-	image := []byte("image")
 	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
-		case "/list":
-			http.Redirect(writer, request, "/actual-list", http.StatusFound)
-		case "/actual-list":
-			_, _ = fmt.Fprint(writer, `<div class="bbs-list"><a class="aline" href="/detail">2026년 07월 식단표</a></div>`)
-		case "/detail":
-			_, _ = fmt.Fprint(writer, `<div id="bo_v_con"><img src="/image"></div>`)
-		case "/image":
-			_, _ = writer.Write(image)
+		case "/menu":
+			http.Redirect(writer, request, "/actual-menu", http.StatusFound)
+		case "/actual-menu":
+			_, _ = fmt.Fprint(writer, menuPageHTML("/meal-file.php?month=2026-12&amp;id=a.pdf", ""))
+		case "/meal-file.php":
+			http.Redirect(writer, request, "/files/a.pdf", http.StatusFound)
+		case "/files/a.pdf":
+			_, _ = fmt.Fprint(writer, testPDF)
 		default:
 			http.NotFound(writer, request)
 		}
 	}))
-	client, err := NewClient(serverURL+"/list", WithHTTPClient(httpClient), withClock(func() time.Time {
-		return time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC)
-	}))
+	client, err := NewClient(serverURL+"/menu", WithHTTPClient(httpClient), withClock(decemberClock))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,8 +393,49 @@ func TestDownloadAllowsSameOriginRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != string(image) {
+	if string(got) != testPDF {
 		t.Fatalf("download = %q", got)
+	}
+}
+
+func TestDownloadRejectsCrossOriginPDFRedirect(t *testing.T) {
+	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/menu" {
+			_, _ = fmt.Fprint(writer, menuPageHTML("/meal-file.php?month=2026-12&amp;id=a.pdf", ""))
+			return
+		}
+		writer.Header().Set("Location", "https://cdn.example.test/a.pdf?token=sensitive-value")
+		writer.WriteHeader(http.StatusFound)
+	}))
+	client, err := NewClient(serverURL+"/menu", WithHTTPClient(httpClient), withClock(decemberClock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := client.Download(context.Background())
+	if err == nil || path != "" {
+		t.Fatalf("path = %q, error = %v", path, err)
+	}
+	if strings.Contains(err.Error(), "cdn.example.test") || strings.Contains(err.Error(), "sensitive-value") {
+		t.Fatalf("error leaked redirect target: %v", err)
+	}
+}
+
+func TestDownloadRejectsCrossOriginPDFURLBeforeRequest(t *testing.T) {
+	var requests atomic.Int32
+	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests.Add(1)
+		_, _ = fmt.Fprint(writer, menuPageHTML("https://other.example.test/meal-file.php?month=2026-12&amp;token=sensitive-value", ""))
+	}))
+	client, err := NewClient(serverURL+"/menu", WithHTTPClient(httpClient), withClock(decemberClock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Download(context.Background())
+	if err == nil || strings.Contains(err.Error(), "sensitive-value") || strings.Contains(err.Error(), "other.example.test") {
+		t.Fatalf("error = %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want only the menu page", got)
 	}
 }
 

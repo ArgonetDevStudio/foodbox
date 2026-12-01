@@ -13,13 +13,12 @@ import (
 )
 
 const (
-	defaultPort       = 8080
-	defaultDBDir      = "./db"
-	defaultStaticDir  = "./static"
-	defaultSlackURL   = "https://hooks.slack.com/services/"
-	defaultSlackUser  = "점심봇"
-	defaultTimeZone   = "Asia/Seoul"
-	defaultCrawlerURL = "https://eisodosirak.itpage.kr/bbs/board.php?bo_table=basic4"
+	defaultPort      = 8080
+	defaultDBDir     = "./db"
+	defaultStaticDir = "./static"
+	defaultSlackURL  = "https://hooks.slack.com/services/"
+	defaultSlackUser = "점심봇"
+	defaultTimeZone  = "Asia/Seoul"
 )
 
 // Secret prevents credentials from being disclosed through common formatting
@@ -52,7 +51,6 @@ type Config struct {
 	Port          int
 	DBFileDir     string
 	StaticDir     string
-	CrawlURL      string
 	ClovaURL      string
 	ClovaSecret   Secret
 	SlackURL      string
@@ -106,14 +104,12 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		slackChannel = "#" + slackChannel
 	}
 
-	crawlURL := valueOrDefault(lookup, "CRAWL_URL", defaultCrawlerURL)
 	slackURL := valueOrDefault(lookup, "SLACK_URL", defaultSlackURL)
 	if !strings.HasSuffix(slackURL, "/") {
 		slackURL += "/"
 	}
 	for name, rawURL := range map[string]string{
 		"CLOVA_URL": clovaURL,
-		"CRAWL_URL": crawlURL,
 		"SLACK_URL": slackURL,
 	} {
 		if err := validateHTTPURL(name, rawURL); err != nil {
@@ -134,7 +130,6 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		Port:          port,
 		DBFileDir:     dbDir,
 		StaticDir:     staticDir,
-		CrawlURL:      crawlURL,
 		ClovaURL:      clovaURL,
 		ClovaSecret:   NewSecret(clovaSecret),
 		SlackURL:      slackURL,
@@ -152,11 +147,10 @@ func (c Config) String() string {
 		zone = c.Location.String()
 	}
 	return fmt.Sprintf(
-		"Config{Port:%d DBFileDir:%q StaticDir:%q CrawlURL:%q ClovaURL:%q ClovaSecret:%s SlackURL:%q SlackToken:%s SlackChannel:%q SlackUsername:%q AdminToken:%s Location:%q}",
+		"Config{Port:%d DBFileDir:%q StaticDir:%q ClovaURL:%q ClovaSecret:%s SlackURL:%q SlackToken:%s SlackChannel:%q SlackUsername:%q AdminToken:%s Location:%q}",
 		c.Port,
 		c.DBFileDir,
 		c.StaticDir,
-		c.CrawlURL,
 		c.ClovaURL,
 		c.ClovaSecret,
 		c.SlackURL,

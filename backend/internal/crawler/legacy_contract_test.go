@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-func TestLegacyContractDownloadUsesEisoSelectorsCurrentMonthAndRelativeURLs(t *testing.T) {
-	image := []byte{0xff, 0xd8, 0xff, 0x10, 0x20}
+func TestLegacyContractDownloadUsesEisoPDFBlockCurrentMonthAndRelativeURL(t *testing.T) {
+	document := []byte("%PDF-1.7\n%\xe2\xe3\xcf\xd3\nmenu")
 	var mutex sync.Mutex
 	var requestURIs []string
 	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -31,30 +31,23 @@ func TestLegacyContractDownloadUsesEisoSelectorsCurrentMonthAndRelativeURLs(t *t
 		mutex.Unlock()
 
 		switch request.URL.RequestURI() {
-		case "/bbs/board.php?bo_table=basic4":
-			_, _ = io.WriteString(writer, `<a class="aline" href="/outside">2026년 07월 식단표</a>
-				<div class="bbs-list">
-				  <a class="other" href="/wrong-class">2026년 07월 식단표</a>
-				  <a class="aline" href="old">2026년 06월 식단표</a>
-				  <a class="aline" href="detail/current?from=list"> 2026년   07월 월간 식단표 안내 </a>
-				  <a class="aline" href="/second-match">2026년 07월 식단표</a>
+		case "/index.php?page=menu":
+			_, _ = io.WriteString(writer, `<div class="month-switch"><h2>2026년 <strong>12월</strong> 식단표</h2></div>
+				<div class="meal-document" data-pdf-url="/meal-file.php?month=2026-12&amp;id=unflagged.pdf"></div>
+				<a href="/meal-file.php?month=2026-12&amp;id=link.pdf">download</a>
+				<div class="meal-document meal-document-pdf " data-pdf-menu data-pdf-url="meal-file.php?month=2026-12&amp;id=10e342e239c42a0cf4b90e47b56a2090.pdf" data-pdf-title="2026년 12월 식단표">
+				  <img src="/menu-preview.jpg">
 				</div>`)
-		case "/bbs/detail/current?from=list":
-			_, _ = io.WriteString(writer, `<div id="unrelated"><img src="/wrong.jpg"></div>
-				<div id="bo_v_con">
-				  <img src="../../images/menu.jpg?download=1">
-				  <img src="/second.jpg">
-				</div>`)
-		case "/images/menu.jpg?download=1":
-			writer.Header().Set("Content-Type", "image/jpeg")
-			_, _ = writer.Write(image)
+		case "/meal-file.php?month=2026-12&id=10e342e239c42a0cf4b90e47b56a2090.pdf":
+			writer.Header().Set("Content-Type", "application/pdf")
+			_, _ = writer.Write(document)
 		default:
 			http.Error(writer, "unexpected path", http.StatusNotFound)
 		}
 	}))
 
-	client, err := NewClient(serverURL+"/bbs/board.php?bo_table=basic4", WithHTTPClient(httpClient), withClock(func() time.Time {
-		return time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC)
+	client, err := NewClient(serverURL+"/index.php?page=menu", WithHTTPClient(httpClient), withClock(func() time.Time {
+		return time.Date(2026, time.November, 30, 15, 0, 0, 0, time.UTC)
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -68,53 +61,51 @@ func TestLegacyContractDownloadUsesEisoSelectorsCurrentMonthAndRelativeURLs(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(downloaded, image) {
+	if !bytes.Equal(downloaded, document) {
 		t.Fatalf("downloaded = %v", downloaded)
 	}
 	mutex.Lock()
 	gotURIs := append([]string(nil), requestURIs...)
 	mutex.Unlock()
 	wantURIs := []string{
-		"/bbs/board.php?bo_table=basic4",
-		"/bbs/detail/current?from=list",
-		"/images/menu.jpg?download=1",
+		"/index.php?page=menu",
+		"/meal-file.php?month=2026-12&id=10e342e239c42a0cf4b90e47b56a2090.pdf",
 	}
 	if !reflect.DeepEqual(gotURIs, wantURIs) {
 		t.Fatalf("request URIs = %#v, want %#v", gotURIs, wantURIs)
 	}
 }
 
-func TestLegacyContractDownloadFallsBackToFirstAnchorOnlyInsideContent(t *testing.T) {
-	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		switch request.URL.Path {
-		case "/list":
-			_, _ = io.WriteString(writer, `<div class="bbs-list"><a class="aline" href="/detail">2026년 07월 식단표</a></div>`)
-		case "/detail":
-			_, _ = io.WriteString(writer, `<a href="/outside">outside</a><div id="bo_v_con"><a href="assets/menu.png">menu</a></div>`)
-		case "/assets/menu.png":
-			_, _ = io.WriteString(writer, "png-bytes")
-		default:
-			http.NotFound(writer, request)
-		}
-	}))
-
-	client, err := NewClient(serverURL+"/list", WithHTTPClient(httpClient), withClock(func() time.Time {
-		return time.Date(2026, time.July, 31, 23, 59, 59, 0, koreaLocation)
-	}))
-	if err != nil {
-		t.Fatal(err)
+func TestLegacyContractDownloadUsesSeoulMonthBoundary(t *testing.T) {
+	tests := []struct {
+		name  string
+		now   time.Time
+		month string
+	}{
+		{name: "last Seoul second of November", now: time.Date(2026, time.November, 30, 14, 59, 59, 0, time.UTC), month: "2026-11"},
+		{name: "first Seoul second of December", now: time.Date(2026, time.November, 30, 15, 0, 0, 0, time.UTC), month: "2026-12"},
 	}
-	path, err := client.Download(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(path)
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "png-bytes" {
-		t.Fatalf("download = %q", got)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if request.URL.Path == "/menu" {
+					_, _ = fmt.Fprintf(writer, `<div data-pdf-menu data-pdf-url="/meal-file.php?month=%s&amp;id=a.pdf"></div>`, test.month)
+					return
+				}
+				_, _ = io.WriteString(writer, "%PDF-1.4")
+			}))
+			client, err := NewClient(serverURL+"/menu", WithHTTPClient(httpClient), withClock(func() time.Time {
+				return test.now
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, err := client.Download(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Remove(path)
+		})
 	}
 }
 
@@ -141,29 +132,27 @@ func TestLegacyContractDownloadRejectsEveryNon2xxStage(t *testing.T) {
 		failedPath string
 		status     int
 	}{
-		{name: "list", failedPath: "/list", status: http.StatusServiceUnavailable},
-		{name: "detail", failedPath: "/detail", status: http.StatusNotFound},
-		{name: "image", failedPath: "/image", status: http.StatusBadGateway},
+		{name: "menu page", failedPath: "/index.php", status: http.StatusServiceUnavailable},
+		{name: "PDF", failedPath: "/meal-file.php", status: http.StatusNotFound},
+		{name: "PDF gateway", failedPath: "/meal-file.php", status: http.StatusBadGateway},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				if request.URL.Path == test.failedPath {
-					http.Error(writer, "failure", test.status)
+					writer.WriteHeader(test.status)
 					return
 				}
 				switch request.URL.Path {
-				case "/list":
-					_, _ = io.WriteString(writer, `<div class="bbs-list"><a class="aline" href="/detail">2026년 07월 식단표</a></div>`)
-				case "/detail":
-					_, _ = io.WriteString(writer, `<div id="bo_v_con"><img src="/image"></div>`)
-				case "/image":
-					_, _ = io.WriteString(writer, "image")
+				case "/index.php":
+					_, _ = io.WriteString(writer, `<div data-pdf-menu data-pdf-url="/meal-file.php?month=2026-12&amp;id=a.pdf"></div>`)
+				case "/meal-file.php":
+					_, _ = io.WriteString(writer, "%PDF-1.7")
 				}
 			}))
 
-			client, err := NewClient(serverURL+"/list", WithHTTPClient(httpClient), withClock(func() time.Time {
-				return time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC)
+			client, err := NewClient(serverURL+"/index.php?page=menu", WithHTTPClient(httpClient), withClock(func() time.Time {
+				return time.Date(2026, time.December, 1, 0, 0, 0, 0, koreaLocation)
 			}))
 			if err != nil {
 				t.Fatal(err)
@@ -182,26 +171,24 @@ func TestLegacyContractOversizedStreamRemovesTemporaryDownload(t *testing.T) {
 
 	serverURL, httpClient := newCrawlerTLSServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
-		case "/list":
-			_, _ = io.WriteString(writer, `<div class="bbs-list"><a class="aline" href="/detail">2026년 07월 식단표</a></div>`)
-		case "/detail":
-			_, _ = io.WriteString(writer, `<div id="bo_v_con"><img src="/stream"></div>`)
-		case "/stream":
+		case "/menu":
+			_, _ = io.WriteString(writer, `<div data-pdf-menu data-pdf-url="/meal-file.php?month=2026-12&amp;id=a.pdf"></div>`)
+		case "/meal-file.php":
 			writer.(http.Flusher).Flush()
-			_, _ = io.WriteString(writer, "12345")
+			_, _ = io.WriteString(writer, "%PDF-1.7 and more")
 		}
 	}))
 
-	client, err := NewClient(serverURL+"/list",
+	client, err := NewClient(serverURL+"/menu",
 		WithHTTPClient(httpClient),
-		withClock(func() time.Time { return time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC) }),
-		WithLimits(1024, 4),
+		withClock(func() time.Time { return time.Date(2026, time.December, 1, 0, 0, 0, 0, koreaLocation) }),
+		WithLimits(1024, 8),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	path, err := client.Download(context.Background())
-	if err == nil || path != "" || !strings.Contains(err.Error(), "exceeds 4 bytes") {
+	if err == nil || path != "" || !strings.Contains(err.Error(), "exceeds 8 bytes") {
 		t.Fatalf("path = %q, error = %v", path, err)
 	}
 	remaining, err := filepath.Glob(filepath.Join(temporaryDirectory, "foodbox-menu-*"))

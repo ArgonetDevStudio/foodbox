@@ -81,7 +81,6 @@ func TestProductionProcessLoadsEnvironmentServesAndShutsDown(t *testing.T) {
 		"DB_FILE_DIR":            dataDirectory,
 		"STATIC_DIR":             staticDirectory,
 		"TZ":                     "Asia/Seoul",
-		"CRAWL_URL":              "https://vendor.example.test/menu",
 		"CLOVA_URL":              external.URL + "/clova",
 		"CLOVA_SECRET_KEY":       clovaSecret,
 		"SLACK_URL":              external.URL + "/services/",

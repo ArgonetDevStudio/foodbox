@@ -63,6 +63,25 @@ func TestAdminTokenIsOptional(t *testing.T) {
 	}
 }
 
+func TestCrawlURLIsNoLongerConfigurable(t *testing.T) {
+	t.Parallel()
+
+	environment := map[string]string{
+		"CLOVA_URL":        "https://clova.example.test/ocr",
+		"CLOVA_SECRET_KEY": "clova-secret",
+		"SLACK_TOKEN":      "slack-secret",
+		"SLACK_CHANNEL":    "#lunch",
+		"CRAWL_URL":        "not a URL",
+	}
+	loaded, err := LoadFromLookup(mapLookup(environment))
+	if err != nil {
+		t.Fatalf("LoadFromLookup() error = %v", err)
+	}
+	if strings.Contains(loaded.String(), "Crawl") || strings.Contains(loaded.String(), "not a URL") {
+		t.Fatalf("Config.String() = %s", loaded.String())
+	}
+}
+
 func TestConfigRejectsInvalidEnvironment(t *testing.T) {
 	t.Parallel()
 
