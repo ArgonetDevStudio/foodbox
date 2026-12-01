@@ -11,17 +11,28 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
 )
 
+// MenuPageURL is the vendor page that links the current month's menu PDF.
+const MenuPageURL = "https://eisodosirak.gabia.io/index.php?page=menu"
+
 const (
-	defaultTimeout       = 15 * time.Second
-	defaultMaxHTMLSize   = int64(4 << 20)
-	defaultMaxImageSize  = int64(20 << 20)
-	defaultMenuTitleTerm = "식단표"
+	defaultTimeout         = 15 * time.Second
+	defaultMaxHTMLSize     = int64(4 << 20)
+	defaultMaxDocumentSize = int64(20 << 20)
+	menuDocumentPath       = "/meal-file.php"
+	menuBlockSelector      = "[data-pdf-menu][data-pdf-url]"
+)
+
+var (
+	pdfSignature       = []byte("%PDF-")
+	menuTitleMonthText = regexp.MustCompile(`(\d{4})\s*년\s*(\d{1,2})\s*월`)
 )
 
 var koreaLocation = time.FixedZone("Asia/Seoul", 9*60*60)
@@ -54,12 +65,12 @@ type ipResolver interface {
 }
 
 type Client struct {
-	listURL      *url.URL
-	origin       string
-	httpClient   HTTPClient
-	maxHTMLSize  int64
-	maxImageSize int64
-	now          func() time.Time
+	pageURL         *url.URL
+	origin          string
+	httpClient      HTTPClient
+	maxHTMLSize     int64
+	maxDocumentSize int64
+	now             func() time.Time
 }
 
 type Option func(*Client)
@@ -72,13 +83,13 @@ func WithHTTPClient(client HTTPClient) Option {
 	}
 }
 
-func WithLimits(maxHTMLSize, maxImageSize int64) Option {
+func WithLimits(maxHTMLSize, maxDocumentSize int64) Option {
 	return func(c *Client) {
 		if maxHTMLSize > 0 {
 			c.maxHTMLSize = maxHTMLSize
 		}
-		if maxImageSize > 0 {
-			c.maxImageSize = maxImageSize
+		if maxDocumentSize > 0 {
+			c.maxDocumentSize = maxDocumentSize
 		}
 	}
 }
@@ -91,8 +102,8 @@ func withClock(now func() time.Time) Option {
 	}
 }
 
-func NewClient(listURL string, options ...Option) (*Client, error) {
-	parsed, err := url.Parse(listURL)
+func NewClient(pageURL string, options ...Option) (*Client, error) {
+	parsed, err := url.Parse(pageURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Hostname() == "" {
 		return nil, errors.New("crawler URL must be an absolute URL")
 	}
@@ -107,11 +118,11 @@ func NewClient(listURL string, options ...Option) (*Client, error) {
 	}
 
 	c := &Client{
-		listURL:      parsed,
-		origin:       canonicalOrigin(parsed),
-		httpClient:   newHTTPClient(net.DefaultResolver),
-		maxHTMLSize:  defaultMaxHTMLSize,
-		maxImageSize: defaultMaxImageSize,
+		pageURL:         parsed,
+		origin:          canonicalOrigin(parsed),
+		httpClient:      newHTTPClient(net.DefaultResolver),
+		maxHTMLSize:     defaultMaxHTMLSize,
+		maxDocumentSize: defaultMaxDocumentSize,
 		now: func() time.Time {
 			return time.Now().In(koreaLocation)
 		},
@@ -182,60 +193,58 @@ func resolvePublicAddresses(ctx context.Context, resolver ipResolver, host strin
 	return addresses, nil
 }
 
-// Download saves the current month's menu image to a temporary file. The
-// caller owns the returned file and must remove it when processing finishes.
+// Download saves the current month's menu PDF to a temporary file. The caller
+// owns the returned file and must remove it when processing finishes.
 func (c *Client) Download(ctx context.Context) (string, error) {
-	detailURL, err := c.findCurrentDetailURL(ctx, c.now())
+	documentURL, err := c.findCurrentDocumentURL(ctx, c.now().In(koreaLocation))
 	if err != nil {
 		return "", err
 	}
-	imageURL, err := c.findImageURL(ctx, detailURL)
-	if err != nil {
-		return "", err
-	}
-	return c.downloadImage(ctx, imageURL)
+	return c.downloadDocument(ctx, documentURL)
 }
 
-func (c *Client) findCurrentDetailURL(ctx context.Context, now time.Time) (*url.URL, error) {
-	document, err := c.fetchDocument(ctx, c.listURL)
+func (c *Client) findCurrentDocumentURL(ctx context.Context, now time.Time) (*url.URL, error) {
+	document, err := c.fetchDocument(ctx, c.pageURL)
 	if err != nil {
-		return nil, fmt.Errorf("fetch menu list: %w", err)
+		return nil, fmt.Errorf("fetch menu page: %w", err)
 	}
 
-	month := now.Format("2006년 01월")
-	var href string
-	document.Find(".bbs-list a.aline").EachWithBreak(func(_ int, selection *goquery.Selection) bool {
-		title := strings.Join(strings.Fields(selection.Text()), " ")
-		if strings.Contains(title, month) && strings.Contains(title, defaultMenuTitleTerm) {
-			href, _ = selection.Attr("href")
-			return false
-		}
+	blocks := document.Find(menuBlockSelector)
+	switch blocks.Length() {
+	case 0:
+		return nil, errors.New("menu page does not contain a PDF menu")
+	case 1:
+	default:
+		return nil, fmt.Errorf("menu page contains %d PDF menus", blocks.Length())
+	}
+	month := now.Format("2006-01")
+	reference, _ := blocks.Attr("data-pdf-url")
+	documentURL, err := c.resolveURL(c.pageURL, reference)
+	if err != nil {
+		return nil, err
+	}
+	if documentURL.Path != menuDocumentPath {
+		return nil, errors.New("menu PDF URL has an unexpected path")
+	}
+	if documentURL.Query().Get("month") != month {
+		return nil, fmt.Errorf("menu PDF not found for %s", month)
+	}
+	if title, _ := blocks.Attr("data-pdf-title"); !titleMatchesMonth(title, now) {
+		return nil, fmt.Errorf("menu PDF title does not match %s", month)
+	}
+	return documentURL, nil
+}
+
+// titleMatchesMonth cross-checks an optional "YYYY년 M월" title against the
+// month already required by the PDF URL.
+func titleMatchesMonth(title string, now time.Time) bool {
+	match := menuTitleMonthText.FindStringSubmatch(title)
+	if match == nil {
 		return true
-	})
-	if strings.TrimSpace(href) == "" {
-		return nil, fmt.Errorf("menu link not found for %s", month)
 	}
-	return c.resolveURL(c.listURL, href)
-}
-
-func (c *Client) findImageURL(ctx context.Context, detailURL *url.URL) (*url.URL, error) {
-	document, err := c.fetchDocument(ctx, detailURL)
-	if err != nil {
-		return nil, fmt.Errorf("fetch menu detail: %w", err)
-	}
-
-	content := document.Find("#bo_v_con").First()
-	if content.Length() == 0 {
-		return nil, errors.New("menu detail does not contain #bo_v_con")
-	}
-	imageRef, _ := content.Find("img").First().Attr("src")
-	if strings.TrimSpace(imageRef) == "" {
-		imageRef, _ = content.Find("a").First().Attr("href")
-	}
-	if strings.TrimSpace(imageRef) == "" {
-		return nil, errors.New("menu image not found in #bo_v_con")
-	}
-	return c.resolveURL(detailURL, imageRef)
+	year, _ := strconv.Atoi(match[1])
+	month, _ := strconv.Atoi(match[2])
+	return year == now.Year() && month == int(now.Month())
 }
 
 func (c *Client) fetchDocument(ctx context.Context, target *url.URL) (*goquery.Document, error) {
@@ -260,25 +269,31 @@ func (c *Client) fetchDocument(ctx context.Context, target *url.URL) (*goquery.D
 	return document, nil
 }
 
-func (c *Client) downloadImage(ctx context.Context, imageURL *url.URL) (path string, resultErr error) {
-	resp, err := c.get(ctx, imageURL)
+func (c *Client) downloadDocument(ctx context.Context, documentURL *url.URL) (path string, resultErr error) {
+	resp, err := c.get(ctx, documentURL)
 	if err != nil {
-		return "", fmt.Errorf("download menu image: %w", err)
+		return "", fmt.Errorf("download menu PDF: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.ContentLength > c.maxImageSize {
-		return "", fmt.Errorf("menu image exceeds %d bytes", c.maxImageSize)
+	if resp.ContentLength > c.maxDocumentSize {
+		return "", fmt.Errorf("menu PDF exceeds %d bytes", c.maxDocumentSize)
 	}
 
-	file, err := os.CreateTemp("", "foodbox-menu-*")
+	body := io.LimitReader(resp.Body, c.maxDocumentSize+1)
+	header := make([]byte, len(pdfSignature))
+	if _, err := io.ReadFull(body, header); err != nil || !bytes.Equal(header, pdfSignature) {
+		return "", errors.New("menu document is not a PDF")
+	}
+
+	file, err := os.CreateTemp("", "foodbox-menu-*.pdf")
 	if err != nil {
-		return "", fmt.Errorf("create menu image temporary file: %w", err)
+		return "", fmt.Errorf("create menu PDF temporary file: %w", err)
 	}
 	path = file.Name()
 	keep := false
 	defer func() {
 		if closeErr := file.Close(); resultErr == nil && closeErr != nil {
-			resultErr = fmt.Errorf("close menu image: %w", closeErr)
+			resultErr = fmt.Errorf("close menu PDF: %w", closeErr)
 		}
 		if resultErr != nil || !keep {
 			_ = os.Remove(path)
@@ -286,15 +301,15 @@ func (c *Client) downloadImage(ctx context.Context, imageURL *url.URL) (path str
 		}
 	}()
 
-	written, err := io.Copy(file, io.LimitReader(resp.Body, c.maxImageSize+1))
+	written, err := io.Copy(file, io.MultiReader(bytes.NewReader(header), body))
 	if err != nil {
-		return path, fmt.Errorf("write menu image: %w", err)
+		return path, fmt.Errorf("write menu PDF: %w", err)
 	}
-	if written > c.maxImageSize {
-		return path, fmt.Errorf("menu image exceeds %d bytes", c.maxImageSize)
+	if written > c.maxDocumentSize {
+		return path, fmt.Errorf("menu PDF exceeds %d bytes", c.maxDocumentSize)
 	}
 	if err := file.Sync(); err != nil {
-		return path, fmt.Errorf("sync menu image: %w", err)
+		return path, fmt.Errorf("sync menu PDF: %w", err)
 	}
 	keep = true
 	return path, nil

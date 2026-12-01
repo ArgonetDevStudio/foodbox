@@ -19,6 +19,7 @@ import (
 	"github.com/LooLookProject/foodbox/backend/internal/domain"
 	"github.com/LooLookProject/foodbox/backend/internal/httpapi"
 	"github.com/LooLookProject/foodbox/backend/internal/ocr"
+	"github.com/LooLookProject/foodbox/backend/internal/pdfmenu"
 	"github.com/LooLookProject/foodbox/backend/internal/scheduler"
 	"github.com/LooLookProject/foodbox/backend/internal/service"
 	"github.com/LooLookProject/foodbox/backend/internal/slack"
@@ -147,7 +148,7 @@ func buildServices(cfg *config.Config) (*service.MenuService, *service.Notificat
 	if err != nil {
 		return nil, nil, fmt.Errorf("open image hash store: %w", err)
 	}
-	crawlClient, err := crawler.NewClient(cfg.CrawlURL)
+	crawlClient, err := crawler.NewClient(crawler.MenuPageURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("build crawler client: %w", err)
 	}
@@ -166,6 +167,7 @@ func buildServices(cfg *config.Config) (*service.MenuService, *service.Notificat
 		clovaAdapter{client: clovaClient},
 		service.ParserFunc(ocr.Parse),
 		hashes,
+		service.WithPDFReader(pdfmenu.NewReader()),
 		service.WithDateClock(func() domain.LocalDate {
 			return domain.FromTime(time.Now().In(cfg.Location))
 		}),

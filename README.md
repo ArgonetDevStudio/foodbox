@@ -1,8 +1,11 @@
 # Foodbox
 
-Foodbox downloads the Eisodosirak lunch menu image, parses it with Naver Clova
-OCR, keeps the result in a file database, renders a Svelte calendar, and sends
-daily Slack notifications.
+Foodbox downloads the current month's Eisodosirak lunch menu PDF from
+`https://eisodosirak.gabia.io/index.php?page=menu`, reads the menu from the
+PDF's first-page text layer, falls back to Naver Clova OCR of that page rendered
+at 100 DPI when the text yields no valid menu, keeps the result in a file
+database, renders a Svelte calendar, and sends daily Slack notifications. The
+second PDF page (salads) is ignored.
 
 Production runs as two small containers:
 
@@ -16,6 +19,8 @@ Production runs as two small containers:
 - Go 1.26.10 (the toolchain pinned by CI and release workflows; `go.mod`
   declares Go 1.26.0 as the module minimum)
 - Node.js 24 and npm
+- poppler-utils (`pdftotext` and `pdftoppm`) for the menu PDF pipeline and its
+  tests; outside CI, tests that need them are skipped when they are missing
 - Docker with Docker Compose v2 for container testing or deployment
 
 ## Local development
@@ -78,6 +83,14 @@ go vet ./...
 go build ./cmd/foodbox
 ```
 
+To compare real Clova OCR of the rendered first page with the text-layer
+result without touching the database, run from `backend/` with the Clova
+variables exported (`FOODBOX_LIVE_OCR_PDF` optionally selects another PDF):
+
+```bash
+FOODBOX_LIVE_OCR=1 go test ./internal/pdfmenu -run '^TestLiveOCRDryRun$' -count=1 -v
+```
+
 Run the frontend build from `front/`:
 
 ```bash
@@ -109,7 +122,6 @@ variables only; secret values are intentionally omitted.
 | `CLOVA_SECRET_KEY` | Yes | Clova OCR credential |
 | `SLACK_TOKEN` | Yes | Incoming-webhook path secret, not a bot OAuth token |
 | `SLACK_CHANNEL` | Yes | Slack destination channel |
-| `CRAWL_URL` | No | Eisodosirak menu board URL |
 | `SLACK_URL` | No | Slack webhook base URL |
 | `SLACK_USERNAME` | No | Display name used by the Slack message |
 | `ADMIN_TOKEN` | No | Internal management API credential; an empty value disables those routes |
@@ -138,7 +150,7 @@ Management routes implemented by the application:
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| `POST` | `/api/crawl` | Download, OCR, and persist the current menu |
+| `POST` | `/api/crawl` | Download, parse, and persist the current menu PDF |
 | `POST` | `/api/upload` | Parse one multipart `file` upload, limited to 10 MB |
 | `POST` | `/api/menu/manual` | Validate and upsert one menu from an ISO date and ordered menu list |
 | `POST` | `/api/slack/notify` | Send today's notification immediately |
@@ -187,8 +199,9 @@ All state-changing management routes require `POST`.
 - Deployment snapshots preserve legacy records with `"menus": null`, which the
   Go store reads as a nil slice; non-array or non-string menu values remain
   invalid, and new writes use arrays.
-- `metadata.json` persists the last successfully processed image hash, avoiding
-  duplicate OCR work across restarts. A matching hash is skipped only while the
+- `metadata.json` persists the last successfully processed menu PDF hash (still
+  under the `lastImageHash` key), avoiding duplicate parsing and OCR work across
+  restarts. A matching hash is skipped only while the
   database still contains today's menu, so missing state can repair itself.
 - Writes use a unique temporary file, file and directory sync, and atomic
   replacement. Only one application instance may own the volume.

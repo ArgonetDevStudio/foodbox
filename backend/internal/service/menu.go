@@ -18,10 +18,13 @@ import (
 const (
 	defaultMaxImageBytes int64 = 10 << 20
 	todayFailureCooldown       = 30 * time.Second
-	// Download can make three 15-second HTTP requests before the 15-second OCR
-	// request. Keep a small margin for parsing and persistence.
+	// Download makes two 15-second HTTP requests. PDF text extraction and the
+	// fallback page render are each bounded at 10 seconds before the 15-second
+	// OCR request. Keep a small margin for parsing and persistence.
 	todayRefreshTimeout = 75 * time.Second
 )
+
+var pdfSignature = []byte("%PDF-")
 
 var (
 	ErrNotConfigured         = errors.New("service dependency not configured")
@@ -60,6 +63,13 @@ type OCRClientFunc func(context.Context, []byte) ([]byte, error)
 
 func (f OCRClientFunc) Recognize(ctx context.Context, image []byte) ([]byte, error) {
 	return f(ctx, image)
+}
+
+// PDFReader reads the first page of the vendor's menu PDF. ParseText uses the
+// embedded text layer; RenderFirstPage produces an image for OCR fallback.
+type PDFReader interface {
+	ParseText(ctx context.Context, document []byte, today domain.LocalDate) ([]domain.Menu, error)
+	RenderFirstPage(ctx context.Context, document []byte) ([]byte, error)
 }
 
 type Parser interface {
@@ -105,6 +115,14 @@ func WithTimeClock(now func() time.Time) MenuServiceOption {
 	}
 }
 
+func WithPDFReader(reader PDFReader) MenuServiceOption {
+	return func(service *MenuService) {
+		if reader != nil {
+			service.pdf = reader
+		}
+	}
+}
+
 // WithRemoveFile is intended for tests that need to observe temporary-file
 // cleanup. Production callers should use the default os.Remove implementation.
 func WithRemoveFile(remove func(string) error) MenuServiceOption {
@@ -121,6 +139,7 @@ type MenuService struct {
 	ocr        OCRClient
 	parser     Parser
 	hashes     HashStore
+	pdf        PDFReader
 
 	now            func() domain.LocalDate
 	timeNow        func() time.Time
@@ -377,7 +396,7 @@ func (s *MenuService) CrawlWithOptions(ctx context.Context, options CrawlOptions
 		}
 	}
 
-	menus, err := s.parse(ctx, image)
+	menus, err := s.parseDownload(ctx, image)
 	if err != nil {
 		return CrawlResult{}, err
 	}
@@ -443,6 +462,42 @@ func (s *MenuService) SaveManual(ctx context.Context, date domain.LocalDate, men
 		return domain.Menu{}, fmt.Errorf("save manual menu: %w", err)
 	}
 	return menu, nil
+}
+
+// parseDownload prefers a PDF's text layer and renders its first page for OCR
+// only when the text yields no valid menu. Other downloads are OCR images.
+func (s *MenuService) parseDownload(ctx context.Context, document []byte) ([]domain.Menu, error) {
+	if !bytes.HasPrefix(document, pdfSignature) {
+		return s.parse(ctx, document)
+	}
+	if s.pdf == nil {
+		return nil, fmt.Errorf("parse menu PDF: %w", ErrNotConfigured)
+	}
+	menus, textErr := s.pdf.ParseText(ctx, document, s.now())
+	if textErr == nil && hasValidMenu(menus) {
+		return menus, nil
+	}
+	if textErr == nil {
+		textErr = errors.New("no valid menus in PDF text")
+	}
+	image, err := s.pdf.RenderFirstPage(ctx, document)
+	if err != nil {
+		return nil, errors.Join(textErr, fmt.Errorf("render menu PDF: %w", err))
+	}
+	menus, err = s.parse(ctx, image)
+	if err != nil {
+		return nil, errors.Join(textErr, err)
+	}
+	return menus, nil
+}
+
+func hasValidMenu(menus []domain.Menu) bool {
+	for _, menu := range menus {
+		if menu.Valid {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *MenuService) parse(ctx context.Context, image []byte) ([]domain.Menu, error) {

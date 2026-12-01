@@ -50,8 +50,40 @@ func Parse(response []byte, imageReader io.Reader, today domain.LocalDate) ([]do
 	if err != nil {
 		return nil, fmt.Errorf("decode menu image config: %w", err)
 	}
-	fields := payload.Images[0].Fields
-	regions, err := calculateDayRegions(config.Width, config.Height, fields)
+	return parseLayout(payload.Images[0].Fields, config.Width, config.Height, today)
+}
+
+// Field is one positioned text token from a source other than Clova, such as
+// a PDF text layer. Coordinates are image pixels with the origin at top left.
+type Field struct {
+	Text   string
+	Left   float64
+	Top    float64
+	Right  float64
+	Bottom float64
+}
+
+// ParseFields applies the same layout rules as Parse to text positions on a
+// width by height pixel page. Every field is treated as fully confident.
+func ParseFields(fields []Field, width, height int, today domain.LocalDate) ([]domain.Menu, error) {
+	converted := make([]clovaField, 0, len(fields))
+	for _, field := range fields {
+		converted = append(converted, clovaField{
+			BoundingPoly: boundingPoly{Vertices: []vertex{
+				{X: field.Left, Y: field.Top},
+				{X: field.Right, Y: field.Top},
+				{X: field.Right, Y: field.Bottom},
+				{X: field.Left, Y: field.Bottom},
+			}},
+			InferText:       field.Text,
+			InferConfidence: 1,
+		})
+	}
+	return parseLayout(converted, width, height, today)
+}
+
+func parseLayout(fields []clovaField, width, height int, today domain.LocalDate) ([]domain.Menu, error) {
+	regions, err := calculateDayRegions(width, height, fields)
 	if err != nil {
 		return nil, err
 	}

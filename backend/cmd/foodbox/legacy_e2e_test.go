@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,6 +27,7 @@ import (
 	"github.com/LooLookProject/foodbox/backend/internal/domain"
 	"github.com/LooLookProject/foodbox/backend/internal/httpapi"
 	"github.com/LooLookProject/foodbox/backend/internal/ocr"
+	"github.com/LooLookProject/foodbox/backend/internal/pdfmenu"
 	"github.com/LooLookProject/foodbox/backend/internal/service"
 	"github.com/LooLookProject/foodbox/backend/internal/slack"
 	"github.com/LooLookProject/foodbox/backend/internal/store"
@@ -64,7 +65,7 @@ type acceptanceClovaRequest struct {
 	Secret      string
 	ContentType string
 	ImageFormat string
-	ImageHash   [32]byte
+	ImageIsPNG  bool
 	DecodeError error
 }
 
@@ -81,12 +82,27 @@ type acceptanceDependencies struct {
 	slack   *slack.Client
 }
 
+// requireAcceptancePoppler skips only outside CI, where poppler-utils is
+// installed so the PDF pipeline is always exercised.
+func requireAcceptancePoppler(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"pdftotext", "pdftoppm"} {
+		if _, err := exec.LookPath(name); err != nil {
+			if os.Getenv("CI") != "" {
+				t.Fatalf("%s is required in CI: %v", name, err)
+			}
+			t.Skipf("%s is not installed", name)
+		}
+	}
+}
+
 func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
-	fixtureDirectory := filepath.Join("..", "..", "internal", "ocr", "testdata")
-	image := acceptanceReadFile(t, filepath.Join(fixtureDirectory, "eiso_202607.jpg"))
-	clovaResponse := acceptanceReadFile(t, filepath.Join(fixtureDirectory, "eiso_202607.json"))
+	requireAcceptancePoppler(t)
+	fixtureDirectory := filepath.Join("..", "..", "internal", "pdfmenu", "testdata")
+	document := acceptanceReadFile(t, filepath.Join(fixtureDirectory, "eiso_202612.pdf"))
+	documentWithoutText := acceptanceReadFile(t, filepath.Join(fixtureDirectory, "blank.pdf"))
 	var golden []acceptanceGoldenMenu
-	acceptanceDecodeJSON(t, acceptanceReadFile(t, filepath.Join(fixtureDirectory, "eiso_202607.golden.json")), &golden)
+	acceptanceDecodeJSON(t, acceptanceReadFile(t, filepath.Join(fixtureDirectory, "eiso_202612.golden.json")), &golden)
 
 	dataDirectory := t.TempDir()
 	legacyDatabase := []byte(`[{"date":[2026,5,1],"menus":["legacy soup","legacy main","legacy side"],"valid":true}]`)
@@ -94,22 +110,22 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	staticDirectory := t.TempDir()
 	acceptanceWriteFile(t, filepath.Join(staticDirectory, "index.html"), []byte("<!doctype html><title>foodbox acceptance</title>"))
 
-	var serveChangedImage atomic.Bool
+	var serveDocumentWithoutText atomic.Bool
 	var vendorRequests atomic.Int32
 	vendor := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		vendorRequests.Add(1)
-		switch request.URL.Path {
-		case "/board":
-			month := time.Now().In(time.FixedZone("Asia/Seoul", 9*60*60)).Format("2006년 01월")
-			_, _ = fmt.Fprintf(response, `<div class="bbs-list"><a class="aline" href="/detail">%s 식단표</a></div>`, month)
-		case "/detail":
-			_, _ = io.WriteString(response, `<div id="bo_v_con"><img src="/menu.jpg"></div>`)
-		case "/menu.jpg":
-			response.Header().Set("Content-Type", "image/jpeg")
-			_, _ = response.Write(image)
-			if serveChangedImage.Load() {
-				_, _ = response.Write([]byte{0})
+		month := time.Now().In(time.FixedZone("Asia/Seoul", 9*60*60)).Format("2006-01")
+		switch request.URL.RequestURI() {
+		case "/index.php?page=menu":
+			_, _ = fmt.Fprintf(response, `<div class="month-switch"><h2>식단표</h2></div>
+<div class="meal-document meal-document-pdf " data-pdf-menu data-pdf-url="meal-file.php?month=%s&amp;id=acceptance.pdf"></div>`, month)
+		case "/meal-file.php?month=" + month + "&id=acceptance.pdf":
+			response.Header().Set("Content-Type", "application/pdf")
+			if serveDocumentWithoutText.Load() {
+				_, _ = response.Write(documentWithoutText)
+				return
 			}
+			_, _ = response.Write(document)
 		default:
 			http.NotFound(response, request)
 		}
@@ -118,17 +134,11 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 
 	clovaRequests := make(chan acceptanceClovaRequest, 4)
 	var clovaCalls atomic.Int32
-	var failClova atomic.Bool
 	clovaServer := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		clovaCalls.Add(1)
 		event := acceptanceDecodeClovaRequest(request)
 		clovaRequests <- event
-		if failClova.Load() {
-			http.Error(response, "mock OCR failure", http.StatusServiceUnavailable)
-			return
-		}
-		response.Header().Set("Content-Type", "application/json")
-		_, _ = response.Write(clovaResponse)
+		http.Error(response, "mock OCR failure", http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(clovaServer.Close)
 
@@ -146,7 +156,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	t.Cleanup(slackServer.Close)
 
 	crawlClient, err := crawler.NewClient(
-		"https://vendor.example.test/board",
+		"https://vendor.example.test/index.php?page=menu",
 		crawler.WithHTTPClient(acceptanceHTTPSClient(vendor)),
 	)
 	if err != nil {
@@ -169,7 +179,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 		t.Fatalf("create Slack client: %v", err)
 	}
 	dependencies := acceptanceDependencies{crawler: crawlClient, clova: clovaClient, slack: slackClient}
-	fixedDate := domain.LocalDate{Year: 2026, Month: 7, Day: 23}
+	fixedDate := domain.LocalDate{Year: 2026, Month: 12, Day: 17}
 
 	application := acceptanceStartApplication(t, dataDirectory, staticDirectory, fixedDate, dependencies)
 
@@ -184,17 +194,11 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 
 	response = acceptanceRequest(t, application.URL, http.MethodPost, "/api/crawl", acceptanceAdminToken)
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":"ok"}`+"\n")
-	if got := vendorRequests.Load(); got != 3 {
-		t.Fatalf("vendor requests after crawl = %d, want 3", got)
+	if got := vendorRequests.Load(); got != 2 {
+		t.Fatalf("vendor requests after crawl = %d, want 2", got)
 	}
-	firstClovaRequest := acceptanceReceive(t, clovaRequests, "Clova request")
-	if firstClovaRequest.DecodeError != nil {
-		t.Fatalf("decode Clova request: %v", firstClovaRequest.DecodeError)
-	}
-	if firstClovaRequest.Method != http.MethodPost || firstClovaRequest.Path != "/invoke" ||
-		firstClovaRequest.Secret != "acceptance-clova-secret" || firstClovaRequest.ContentType != "application/json" ||
-		firstClovaRequest.ImageFormat != "png" || firstClovaRequest.ImageHash != sha256.Sum256(image) {
-		t.Fatalf("unexpected Clova request: %+v", firstClovaRequest)
+	if got := clovaCalls.Load(); got != 0 {
+		t.Fatalf("Clova calls after text-layer crawl = %d, want 0", got)
 	}
 
 	expectedDisk, expectedAPI := acceptanceExpectedMenus(t, golden)
@@ -207,20 +211,20 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	acceptanceAssertResponse(t, response, http.StatusOK, string(expectedAPI))
 
 	response = acceptanceRequest(t, application.URL, http.MethodGet, "/api/menu/today", "")
-	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"date":"2026-07-23","menus":["된장찌개","제육볶음","무생채나물무침","행야채볶음","김말이튀김","산고추무침","꼬마김치"],"isValid":true}}`+"\n")
+	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"date":"2026-12-17","menus":["미역국","제육볶음","도토리묵/양념장","도라지초무침","맛살볶음","오복지무침","꼬마김치"],"isValid":true}}`+"\n")
 
 	response = acceptanceRequest(t, application.URL, http.MethodPost, "/api/slack/notify", acceptanceAdminToken)
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":true}`+"\n")
 	slackRequest := acceptanceReceive(t, slackRequests, "Slack request")
-	wantSlackBody := []byte(`{"channel":"#lunch","username":"점심봇","text":"\u003c2026-07-23 목요일\u003e 점심 메뉴\n• 된장찌개\n• 제육볶음\n• 무생채나물무침\n• 행야채볶음\n• 김말이튀김\n• 산고추무침\n• 꼬마김치","icon_emoji":":bento:"}`)
+	wantSlackBody := []byte(`{"channel":"#lunch","username":"점심봇","text":"\u003c2026-12-17 목요일\u003e 점심 메뉴\n• 미역국\n• 제육볶음\n• 도토리묵/양념장\n• 도라지초무침\n• 맛살볶음\n• 오복지무침\n• 꼬마김치","icon_emoji":":bento:"}`)
 	if slackRequest.Method != http.MethodPost || slackRequest.Path != "/services/T000/B000/acceptance-secret" ||
 		slackRequest.ContentType != "application/json" || !bytes.Equal(slackRequest.Body, wantSlackBody) {
 		t.Fatalf("unexpected Slack request: method=%s path=%s content-type=%s\ngot:  %s\nwant: %s", slackRequest.Method, slackRequest.Path, slackRequest.ContentType, slackRequest.Body, wantSlackBody)
 	}
 
 	metadataPath := filepath.Join(dataDirectory, "metadata.json")
-	imageHash := fmt.Sprintf("%x", md5.Sum(image))
-	wantMetadata := []byte("{\n  \"lastImageHash\": \"" + imageHash + "\"\n}\n")
+	documentHash := fmt.Sprintf("%x", md5.Sum(document))
+	wantMetadata := []byte("{\n  \"lastImageHash\": \"" + documentHash + "\"\n}\n")
 	if actual := acceptanceReadFile(t, metadataPath); !bytes.Equal(actual, wantMetadata) {
 		t.Fatalf("metadata after crawl = %s, want %s", actual, wantMetadata)
 	}
@@ -241,8 +245,8 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	if got := clovaCalls.Load(); got != clovaCallsBeforeDuplicate {
 		t.Fatalf("Clova calls after restart duplicate = %d, want %d", got, clovaCallsBeforeDuplicate)
 	}
-	if got := vendorRequests.Load(); got != vendorRequestsBeforeDuplicate+3 {
-		t.Fatalf("vendor requests after restart duplicate = %d, want %d", got, vendorRequestsBeforeDuplicate+3)
+	if got := vendorRequests.Load(); got != vendorRequestsBeforeDuplicate+2 {
+		t.Fatalf("vendor requests after restart duplicate = %d, want %d", got, vendorRequestsBeforeDuplicate+2)
 	}
 	if actual := acceptanceReadFile(t, filepath.Join(dataDirectory, "db.json")); !bytes.Equal(actual, expectedDisk) {
 		t.Fatal("duplicate crawl after restart changed the database")
@@ -250,23 +254,26 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 
 	databaseBeforeFailure := acceptanceReadFile(t, filepath.Join(dataDirectory, "db.json"))
 	metadataBeforeFailure := acceptanceReadFile(t, metadataPath)
-	serveChangedImage.Store(true)
-	failClova.Store(true)
+	serveDocumentWithoutText.Store(true)
 	response = acceptanceRequest(t, restarted.URL, http.MethodPost, "/api/crawl", acceptanceAdminToken)
 	acceptanceAssertResponse(t, response, http.StatusInternalServerError, `{"status":500,"error":{"errorCode":"INTERNAL_SERVER_ERROR","message":"internal server error"},"data":null}`+"\n")
 	failedClovaRequest := acceptanceReceive(t, clovaRequests, "failed Clova request")
 	if failedClovaRequest.DecodeError != nil {
 		t.Fatalf("decode failed Clova request: %v", failedClovaRequest.DecodeError)
 	}
-	changedImage := append(append([]byte(nil), image...), 0)
-	if failedClovaRequest.ImageHash != sha256.Sum256(changedImage) {
-		t.Fatal("failure path did not submit the changed vendor image to Clova")
+	if failedClovaRequest.Method != http.MethodPost || failedClovaRequest.Path != "/invoke" ||
+		failedClovaRequest.Secret != "acceptance-clova-secret" || failedClovaRequest.ContentType != "application/json" ||
+		failedClovaRequest.ImageFormat != "png" || !failedClovaRequest.ImageIsPNG {
+		t.Fatalf("fallback did not submit the rendered PDF page to Clova: %+v", failedClovaRequest)
+	}
+	if got := clovaCalls.Load(); got != clovaCallsBeforeDuplicate+1 {
+		t.Fatalf("Clova calls after fallback = %d, want %d", got, clovaCallsBeforeDuplicate+1)
 	}
 	if actual := acceptanceReadFile(t, filepath.Join(dataDirectory, "db.json")); !bytes.Equal(actual, databaseBeforeFailure) {
-		t.Fatal("failed OCR crawl changed the database")
+		t.Fatal("failed OCR fallback changed the database")
 	}
 	if actual := acceptanceReadFile(t, metadataPath); !bytes.Equal(actual, metadataBeforeFailure) {
-		t.Fatal("failed OCR crawl changed the persisted image hash")
+		t.Fatal("failed OCR fallback changed the persisted document hash")
 	}
 	response = acceptanceRequest(t, restarted.URL, http.MethodGet, "/healthz", "")
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true}}`+"\n")
@@ -305,6 +312,7 @@ func acceptanceStartApplication(
 		clovaAdapter{client: dependencies.clova},
 		service.ParserFunc(ocr.Parse),
 		hashes,
+		service.WithPDFReader(pdfmenu.NewReader()),
 		service.WithDateClock(func() domain.LocalDate { return today }),
 	)
 	notifications := service.NewNotificationService(
@@ -356,7 +364,7 @@ func acceptanceDecodeClovaRequest(request *http.Request) acceptanceClovaRequest 
 		return event
 	}
 	event.ImageFormat = body.Images[0].Format
-	event.ImageHash = sha256.Sum256(image)
+	event.ImageIsPNG = bytes.HasPrefix(image, []byte("\x89PNG\r\n\x1a\n"))
 	return event
 }
 
