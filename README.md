@@ -16,7 +16,7 @@ Production runs as two small containers:
 
 ## Requirements
 
-- Go 1.26.10 (the toolchain pinned by CI and release workflows; `go.mod`
+- Go 1.26.11 (the toolchain pinned by CI and release workflows; `go.mod`
   declares Go 1.26.0 as the module minimum)
 - Node.js 24 and npm
 - poppler-utils (`pdftotext` and `pdftoppm`) for the menu PDF pipeline and its
