@@ -185,7 +185,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	application := acceptanceStartApplication(t, dataDirectory, staticDirectory, fixedDate, dependencies)
 
 	response := acceptanceRequest(t, application.URL, http.MethodGet, "/healthz", "")
-	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true}}`+"\n")
+	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true,"version":"dev"}}`+"\n")
 
 	response = acceptanceRequest(t, application.URL, http.MethodGet, "/api/menu", "")
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":[{"date":"2026-05-01","menus":["legacy soup","legacy main","legacy side"],"isValid":true,"lunchPlan":null}]}`+"\n")
@@ -235,7 +235,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	t.Cleanup(restarted.Close)
 
 	response = acceptanceRequest(t, restarted.URL, http.MethodGet, "/healthz", "")
-	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true}}`+"\n")
+	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true,"version":"dev"}}`+"\n")
 	response = acceptanceRequest(t, restarted.URL, http.MethodGet, "/api/menu", "")
 	acceptanceAssertResponse(t, response, http.StatusOK, string(expectedAPI))
 
@@ -277,7 +277,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 		t.Fatal("failed OCR fallback changed the persisted document hash")
 	}
 	response = acceptanceRequest(t, restarted.URL, http.MethodGet, "/healthz", "")
-	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true}}`+"\n")
+	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":{"ready":true,"version":"dev"}}`+"\n")
 }
 
 func acceptanceHTTPSClient(server *httptest.Server) *http.Client {

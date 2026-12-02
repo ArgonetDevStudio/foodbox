@@ -105,5 +105,7 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          build-args: |
+            FOODBOX_VERSION=${{ github.sha }}
           cache-from: type=gha,scope=foodbox-amd64
           cache-to: type=gha,mode=max,scope=foodbox-amd64

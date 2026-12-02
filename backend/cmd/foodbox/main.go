@@ -33,6 +33,10 @@ const (
 	writerLockInterval = time.Second
 )
 
+// version identifies the running build in /healthz. Release images set it with
+// -ldflags "-X main.version=<commit SHA>".
+var version = "dev"
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := run(logger); err != nil {
@@ -61,6 +65,7 @@ func run(logger *slog.Logger) error {
 	}
 	handler, err := httpapi.NewHandler(httpapi.Config{
 		AdminToken: cfg.AdminToken.Value(),
+		Version:    version,
 		StaticDir:  cfg.StaticDir,
 		Location:   cfg.Location,
 		Logger:     logger,
@@ -109,7 +114,7 @@ func run(logger *slog.Logger) error {
 		serverDone <- server.Serve(listener)
 	}()
 	close(ready)
-	logger.Info("foodbox started", "port", cfg.Port)
+	logger.Info("foodbox started", "port", cfg.Port, "version", version)
 
 	var resultErr error
 	schedulerStopped := false

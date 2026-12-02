@@ -399,7 +399,9 @@ if not isinstance(value, dict) or set(value) != {"status", "error", "data"}:
 if value["status"] != 200 or value["error"] is not None:
     raise SystemExit(1)
 if contract == "health":
-    if value["data"] != {"ready": True}:
+    health = value["data"]
+    if not isinstance(health, dict) or health.get("ready") is not True or \
+            not set(health) <= {"ready", "version"}:
         raise SystemExit(1)
 elif contract == "menu":
     if not isinstance(value["data"], list):
