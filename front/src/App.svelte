@@ -22,6 +22,7 @@
   }
 
   let menuData = [];
+  let eventData = [];
   const today = seoulToday();
   let year = today.year;
   let month = today.month;
@@ -64,21 +65,25 @@
     applyTheme(theme === 'dark' ? 'light' : 'dark');
   }
 
-  async function fetchMenuData() {
-    loading = true;
+  async function fetchList(url) {
     try {
-      const response = await fetch('/api/menu');
+      const response = await fetch(url);
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
       const data = await response.json();
-      menuData = data.data || [];
+      return data.data || [];
     } catch (error) {
-      console.error('Could not fetch menu data:', error);
-    } finally {
-      loading = false;
-      generateCalendar();
+      console.error(`Could not fetch ${url}:`, error);
+      return [];
     }
+  }
+
+  async function fetchMenuData() {
+    loading = true;
+    [menuData, eventData] = await Promise.all([fetchList('/api/menu'), fetchList('/api/events')]);
+    loading = false;
+    generateCalendar();
   }
 
   function isoDate(targetYear, targetMonth, targetDay) {
@@ -98,6 +103,7 @@
       isCurrentMonth,
       isToday: targetYear === today.year && targetMonth === today.month && day === today.day,
       lunchPlan: menu?.lunchPlan ?? null,
+      events: eventData.filter((item) => item.date === key),
       isValid: Boolean(menu?.isValid),
       menus: menu?.menus ?? []
     };
@@ -128,7 +134,10 @@
   $: agendaDays = daysInMonth.filter(
     (cell) =>
       cell.isCurrentMonth &&
-      (cell.isToday || (cell.weekday !== 0 && cell.weekday !== 6) || cell.menus.length > 0)
+      (cell.isToday ||
+        (cell.weekday !== 0 && cell.weekday !== 6) ||
+        cell.menus.length > 0 ||
+        cell.events.length > 0)
   );
 
   function prevMonth() {
@@ -196,8 +205,17 @@
 <svelte:window on:keydown={handleKeydown} />
 
 {#snippet dayContent(cell)}
+  {#each cell.events as event}
+    <p class="event-badge">
+      <span aria-hidden="true">🎉</span>
+      <span class="visually-hidden">행사:</span>
+      {event.title}
+    </p>
+  {/each}
   {#if cell.lunchPlan}
-    <p class="lunch-plan">{cell.lunchPlan}</p>
+    {#if !cell.events.some((event) => event.title === cell.lunchPlan)}
+      <p class="lunch-plan">{cell.lunchPlan}</p>
+    {/if}
   {:else if cell.menus.length > 0 && !cell.isValid}
     <p class="day-note">{cell.menus.join(' · ')}</p>
   {:else if cell.menus.length > 0}
@@ -308,7 +326,7 @@
             {#if cell.isToday}
               <span class="today-badge">오늘</span>
             {/if}
-            {#if cell.lunchPlan || cell.menus.length > 0}
+            {#if cell.lunchPlan || cell.menus.length > 0 || cell.events.length > 0}
               {@render dayContent(cell)}
             {:else}
               <p class="day-empty">메뉴 정보 없음</p>
@@ -703,6 +721,37 @@
     line-height: 1.4;
     word-break: keep-all;
     overflow-wrap: anywhere;
+  }
+
+  /* Company event; replaces an identical lunch plan */
+  .event-badge {
+    align-self: flex-start;
+    max-width: 100%;
+    margin: 0 0 6px;
+    padding: 2px 10px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    color: var(--accent-strong);
+    font-size: 0.8rem;
+    font-weight: 700;
+    line-height: 1.5;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+  }
+
+  .agenda .event-badge {
+    margin: 0;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
 
   /* Holiday or other day without a lunchbox */

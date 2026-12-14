@@ -185,12 +185,21 @@ func processMenu(date time.Time, menus []string) processDiskMenu {
 
 func processMenuResponse(t *testing.T, database []processDiskMenu) string {
 	t.Helper()
+	stored := make([]domain.Menu, len(database))
+	for index, menu := range database {
+		stored[index] = domain.Menu{
+			Date:  domain.LocalDate{Year: menu.Date[0], Month: menu.Date[1], Day: menu.Date[2]},
+			Menus: menu.Menus,
+			Valid: menu.Valid,
+		}
+	}
+	calendar := domain.NewLunchCalendar(stored, nil)
 	menus := make([]processAPIMenu, 0, len(database))
 	for index := len(database) - 1; index >= 0; index-- {
 		menu := database[index]
 		var lunchPlan *string
 		date := domain.LocalDate{Year: menu.Date[0], Month: menu.Date[1], Day: menu.Date[2]}
-		if plan, ok := domain.LunchPlan(date, menu.Valid); ok {
+		if plan, ok := domain.LunchPlan(date, menu.Valid, calendar); ok {
 			lunchPlan = &plan
 		}
 		menus = append(menus, processAPIMenu{

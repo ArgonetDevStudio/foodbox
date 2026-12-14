@@ -316,11 +316,17 @@ func acceptanceStartApplication(
 		service.WithPDFReader(pdfmenu.NewReader()),
 		service.WithDateClock(func() domain.LocalDate { return today }),
 	)
+	eventStore, err := store.NewEventStore(dataDirectory)
+	if err != nil {
+		t.Fatalf("open event store: %v", err)
+	}
+	events := service.NewEventService(eventStore)
 	notifications := service.NewNotificationService(
 		menus,
 		slackAdapter{client: dependencies.slack},
 		service.NotificationConfig{Channel: "lunch", Username: "점심봇", IconEmoji: ":bento:"},
 		service.WithNotificationDateClock(func() domain.LocalDate { return today }),
+		service.WithNotificationCalendar(menus, events),
 	)
 	location := time.FixedZone("Asia/Seoul", 9*60*60)
 	handler, err := httpapi.NewHandler(httpapi.Config{
@@ -331,7 +337,7 @@ func acceptanceStartApplication(
 			return time.Date(today.Year, time.Month(today.Month), today.Day, 12, 0, 0, 0, location)
 		},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}, menus, notifications)
+	}, menus, events, notifications)
 	if err != nil {
 		t.Fatalf("build HTTP handler: %v", err)
 	}

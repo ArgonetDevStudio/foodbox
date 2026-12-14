@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/LooLookProject/foodbox/backend/internal/domain"
 	"github.com/LooLookProject/foodbox/backend/internal/web"
@@ -23,6 +25,8 @@ const (
 	defaultRequestTimeout  = 30 * time.Second
 	multipartOverheadLimit = int64(1 << 20)
 	defaultVersion         = "dev"
+	maxEventRequestBytes   = int64(4 << 10)
+	maxEventTitleRunes     = 100
 )
 
 // MenuService is the application boundary used by the HTTP transport. It is
@@ -35,6 +39,14 @@ type MenuService interface {
 	Crawl(context.Context) error
 	ParseAndSave(context.Context, string) ([]domain.Menu, error)
 	SaveManual(context.Context, domain.LocalDate, []string) (domain.Menu, error)
+}
+
+// EventService manages company events, which replace lunch plans on their
+// dates and can move the month's eating-out Wednesday.
+type EventService interface {
+	FindAll(context.Context) ([]domain.Event, error)
+	Save(context.Context, domain.Event) (domain.Event, error)
+	Delete(context.Context, domain.LocalDate) error
 }
 
 type NotificationService interface {
@@ -55,6 +67,7 @@ type Config struct {
 
 type handler struct {
 	menus         MenuService
+	events        EventService
 	notifications NotificationService
 	adminToken    string
 	version       string
@@ -67,9 +80,12 @@ type handler struct {
 
 // NewHandler builds the complete application handler. API and readiness paths
 // are always dispatched before the optional Svelte SPA fallback.
-func NewHandler(config Config, menus MenuService, notifications NotificationService) (http.Handler, error) {
+func NewHandler(config Config, menus MenuService, events EventService, notifications NotificationService) (http.Handler, error) {
 	if menus == nil {
 		return nil, errors.New("menu service is required")
+	}
+	if events == nil {
+		return nil, errors.New("event service is required")
 	}
 	if notifications == nil {
 		return nil, errors.New("notification service is required")
@@ -100,6 +116,7 @@ func NewHandler(config Config, menus MenuService, notifications NotificationServ
 
 	h := &handler{
 		menus:         menus,
+		events:        events,
 		notifications: notifications,
 		adminToken:    config.AdminToken,
 		version:       config.Version,
@@ -118,6 +135,9 @@ func NewHandler(config Config, menus MenuService, notifications NotificationServ
 	api.HandleFunc("/api/upload", allowMethods([]string{http.MethodPost}, h.authorize(h.upload)))
 	api.HandleFunc("/api/crawl", allowMethods([]string{http.MethodPost}, h.authorize(h.crawl)))
 	api.HandleFunc("/api/slack/notify", allowMethods([]string{http.MethodPost}, h.authorize(h.notify)))
+	api.HandleFunc("/api/events", allowMethods([]string{http.MethodGet}, h.findEvents))
+	api.HandleFunc("/api/events/save", allowMethods([]string{http.MethodPost}, h.authorize(h.saveEvent)))
+	api.HandleFunc("/api/events/delete", allowMethods([]string{http.MethodPost}, h.authorize(h.deleteEvent)))
 	api.HandleFunc("/", h.notFound)
 
 	var static http.Handler = http.NotFoundHandler()
@@ -171,7 +191,26 @@ func (h *handler) findAll(response http.ResponseWriter, request *http.Request) {
 		h.writeServiceError(response, err)
 		return
 	}
-	h.writeSuccess(response, http.StatusOK, menuResponses(menus))
+	events, err := h.events.FindAll(request.Context())
+	if err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	h.writeSuccess(response, http.StatusOK, menuResponses(menus, domain.NewLunchCalendar(menus, events)))
+}
+
+// lunchCalendar loads every stored menu and event so a response's lunch plans
+// match /api/menu and Slack.
+func (h *handler) lunchCalendar(ctx context.Context) (domain.LunchCalendar, error) {
+	menus, err := h.menus.FindAll(ctx)
+	if err != nil {
+		return domain.LunchCalendar{}, err
+	}
+	events, err := h.events.FindAll(ctx)
+	if err != nil {
+		return domain.LunchCalendar{}, err
+	}
+	return domain.NewLunchCalendar(menus, events), nil
 }
 
 func (h *handler) today(response http.ResponseWriter, request *http.Request) {
@@ -181,7 +220,12 @@ func (h *handler) today(response http.ResponseWriter, request *http.Request) {
 		h.writeServiceError(response, err)
 		return
 	}
-	h.writeSuccess(response, http.StatusOK, newMenuResponse(menu))
+	calendar, err := h.lunchCalendar(request.Context())
+	if err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	h.writeSuccess(response, http.StatusOK, newMenuResponse(menu, calendar))
 }
 
 type manualMenuRequest struct {
@@ -231,7 +275,123 @@ func (h *handler) saveManual(response http.ResponseWriter, request *http.Request
 		h.writeServiceError(response, err)
 		return
 	}
-	h.writeSuccess(response, http.StatusOK, newMenuResponse(menu))
+	calendar, err := h.lunchCalendar(request.Context())
+	if err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	h.writeSuccess(response, http.StatusOK, newMenuResponse(menu, calendar))
+}
+
+func (h *handler) findEvents(response http.ResponseWriter, request *http.Request) {
+	events, err := h.events.FindAll(request.Context())
+	if err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	responses := make([]eventResponse, len(events))
+	for index, event := range events {
+		responses[index] = newEventResponse(event)
+	}
+	h.writeSuccess(response, http.StatusOK, responses)
+}
+
+type saveEventRequest struct {
+	Date  string `json:"date"`
+	Title string `json:"title"`
+}
+
+func (h *handler) saveEvent(response http.ResponseWriter, request *http.Request) {
+	var payload *saveEventRequest
+	if requestErr := decodeEventRequest(response, request, &payload); requestErr != nil {
+		h.writeError(response, requestErr.status, requestErr.code, requestErr.message)
+		return
+	}
+	if payload == nil {
+		h.writeError(response, http.StatusBadRequest, "INVALID_REQUEST", "request body must be a JSON event object")
+		return
+	}
+	date, ok := parseEventDate(payload.Date)
+	if !ok {
+		h.writeError(response, http.StatusBadRequest, "INVALID_DATE", "date must be a valid ISO date (YYYY-MM-DD)")
+		return
+	}
+	title := strings.TrimSpace(payload.Title)
+	if title == "" || utf8.RuneCountInString(title) > maxEventTitleRunes || strings.IndexFunc(title, unicode.IsControl) >= 0 {
+		h.writeError(response, http.StatusBadRequest, "INVALID_TITLE",
+			fmt.Sprintf("title must be 1 to %d characters without control characters", maxEventTitleRunes))
+		return
+	}
+
+	event, err := h.events.Save(request.Context(), domain.Event{Date: date, Title: title})
+	if err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	h.writeSuccess(response, http.StatusOK, newEventResponse(event))
+}
+
+type deleteEventRequest struct {
+	Date string `json:"date"`
+}
+
+func (h *handler) deleteEvent(response http.ResponseWriter, request *http.Request) {
+	var payload *deleteEventRequest
+	if requestErr := decodeEventRequest(response, request, &payload); requestErr != nil {
+		h.writeError(response, requestErr.status, requestErr.code, requestErr.message)
+		return
+	}
+	if payload == nil {
+		h.writeError(response, http.StatusBadRequest, "INVALID_REQUEST", "request body must be a JSON event object")
+		return
+	}
+	date, ok := parseEventDate(payload.Date)
+	if !ok {
+		h.writeError(response, http.StatusBadRequest, "INVALID_DATE", "date must be a valid ISO date (YYYY-MM-DD)")
+		return
+	}
+	if err := h.events.Delete(request.Context(), date); err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	h.writeSuccess(response, http.StatusOK, true)
+}
+
+func decodeEventRequest(response http.ResponseWriter, request *http.Request, target any) *requestError {
+	request.Body = http.MaxBytesReader(response, request.Body, maxEventRequestBytes)
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(target)
+	if err == nil {
+		var trailing any
+		if trailingErr := decoder.Decode(&trailing); trailingErr != io.EOF {
+			err = errors.Join(errors.New("request body must contain exactly one JSON object"), trailingErr)
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return &requestError{
+			status:  http.StatusRequestEntityTooLarge,
+			code:    "REQUEST_TOO_LARGE",
+			message: fmt.Sprintf("request body exceeds %d bytes", tooLarge.Limit),
+		}
+	}
+	return &requestError{
+		status:  http.StatusBadRequest,
+		code:    "INVALID_REQUEST",
+		message: "request body must be exactly one valid JSON event object",
+	}
+}
+
+func parseEventDate(value string) (domain.LocalDate, bool) {
+	date, err := domain.ParseLocalDate(value)
+	if err != nil || date.Validate() != nil {
+		return domain.LocalDate{}, false
+	}
+	return date, true
 }
 
 func (h *handler) crawl(response http.ResponseWriter, request *http.Request) {
@@ -267,7 +427,12 @@ func (h *handler) upload(response http.ResponseWriter, request *http.Request) {
 		h.writeServiceError(response, err)
 		return
 	}
-	h.writeSuccess(response, http.StatusOK, menuResponses(menus))
+	calendar, err := h.lunchCalendar(request.Context())
+	if err != nil {
+		h.writeServiceError(response, err)
+		return
+	}
+	h.writeSuccess(response, http.StatusOK, menuResponses(menus, calendar))
 }
 
 func (h *handler) saveUpload(response http.ResponseWriter, request *http.Request) (string, *requestError) {
@@ -504,21 +669,21 @@ func isReservedPath(path string) bool {
 		path == "/healthz" || strings.HasPrefix(path, "/healthz/")
 }
 
-func menuResponses(menus []domain.Menu) []menuResponse {
+func menuResponses(menus []domain.Menu, calendar domain.LunchCalendar) []menuResponse {
 	responses := make([]menuResponse, len(menus))
 	for index, menu := range menus {
-		responses[index] = newMenuResponse(menu)
+		responses[index] = newMenuResponse(menu, calendar)
 	}
 	return responses
 }
 
-func newMenuResponse(menu domain.Menu) menuResponse {
+func newMenuResponse(menu domain.Menu, calendar domain.LunchCalendar) menuResponse {
 	items := append([]string(nil), menu.Menus...)
 	if items == nil {
 		items = []string{}
 	}
 	var lunchPlan *string
-	if plan, ok := domain.LunchPlan(menu.Date, menu.Valid); ok {
+	if plan, ok := domain.LunchPlan(menu.Date, menu.Valid, calendar); ok {
 		lunchPlan = &plan
 	}
 	return menuResponse{
@@ -545,6 +710,15 @@ type menuResponse struct {
 	Menus     []string `json:"menus"`
 	IsValid   bool     `json:"isValid"`
 	LunchPlan *string  `json:"lunchPlan"`
+}
+
+type eventResponse struct {
+	Date  string `json:"date"`
+	Title string `json:"title"`
+}
+
+func newEventResponse(event domain.Event) eventResponse {
+	return eventResponse{Date: event.Date.String(), Title: event.Title}
 }
 
 type requestError struct {

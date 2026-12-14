@@ -582,8 +582,13 @@ func TestRequestTimeout(t *testing.T) {
 
 func newTestHandler(t *testing.T, config Config, menus MenuService, notifications NotificationService) http.Handler {
 	t.Helper()
+	return newEventTestHandler(t, config, menus, &fakeEventService{}, notifications)
+}
+
+func newEventTestHandler(t *testing.T, config Config, menus MenuService, events EventService, notifications NotificationService) http.Handler {
+	t.Helper()
 	config.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	handler, err := NewHandler(config, menus, notifications)
+	handler, err := NewHandler(config, menus, events, notifications)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}

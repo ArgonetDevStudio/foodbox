@@ -29,7 +29,7 @@ For 이소도시락 menu originals and operation-ready JSON (식단표 원본·�
 ## Current architecture
 
 - `backend/`: Go API, scheduler, crawler, OCR, file store, Slack client, and
-  static-file server; automation uses Go 1.26.11 and `go.mod` permits Go 1.26+
+  static-file server; automation uses Go 1.26.12 and `go.mod` permits Go 1.26+
 - `front/`: Svelte 5 UI, compiled into the Go container image
 - `deploy/Caddyfile`: public HTTP/HTTPS edge and automatic certificates
 - `docker-compose.yml`: `app-blue`/`app-green` non-root Go release slots and
@@ -51,9 +51,16 @@ Treat externally visible API, persistence, OCR, and Slack behavior as stable.
   `아르고넷 점심 메뉴` header, bullets, whitespace, and full message bytes are
   contract-tested.
 - Notifications run at 09:00 Asia/Seoul. Preserve weekend/invalid skips,
-  non-last-Wednesday `데니스델리 🥗`, and last-Wednesday `외식 🍽`.
+  `데니스델리 🥗` on other Wednesdays, and `외식 🍽` on the month's last
+  Wednesday, moved back a week at a time while that Wednesday has a company
+  event or a stored invalid (holiday) menu.
+- Company events (`events.json`, one per date; public `GET /api/events`, admin
+  `POST /api/events/save` and `/api/events/delete`) are lunch events: the plan
+  is the event title, and a weekday event sends its title even when the menu is
+  missing or invalid. If events or menus cannot be loaded, send nothing.
 - Menu API objects always include `lunchPlan` (string or `null`) from
-  `domain.LunchPlan`, the single Wednesday rule shared with Slack.
+  `domain.LunchPlan`, the single rule shared with Slack; invalid menus keep
+  `null`.
 - Startup refresh and notification never overlap. A tick during refresh is
   queued; a process starting at or after 09:00 schedules the next day rather
   than backfilling.
