@@ -1731,6 +1731,48 @@ class OperationTests(unittest.TestCase):
             str(self.root / "db"),
         ], check=True)
 
+    def test_events_file_created_or_changed_after_snapshot_is_valid(self):
+        backups = self.root / "backups"
+        backups.mkdir()
+        snapshot = subprocess.check_output([
+            "python3", str(REPOSITORY / "scripts" / "db_snapshot.py"),
+            str(self.root / "db"), str(backups), str(os.getuid()), str(os.getgid()),
+        ], text=True).strip()
+        events = self.root / "db" / "events.json"
+        for content in ("", "[]\n", '[{"date":[2026,12,23],"title":"Year End"},'
+                                     '{"date":[2026,12,30],"title":"December Table"}]\n'):
+            with self.subTest(content=content):
+                events.write_text(content, encoding="utf-8")
+                (self.root / "db" / ".events.json.tmp-test").write_text("partial", encoding="utf-8")
+                subprocess.run([
+                    "python3", str(REPOSITORY / "scripts" / "db_validate.py"), snapshot,
+                    str(self.root / "db"),
+                ], check=True)
+
+    def test_malformed_events_file_is_rejected(self):
+        backups = self.root / "backups"
+        backups.mkdir()
+        snapshot = subprocess.check_output([
+            "python3", str(REPOSITORY / "scripts" / "db_snapshot.py"),
+            str(self.root / "db"), str(backups), str(os.getuid()), str(os.getgid()),
+        ], text=True).strip()
+        events = self.root / "db" / "events.json"
+        for content in (
+            '[{"date":[2026,12,30],"title":',
+            '{"date":[2026,12,30],"title":"x"}',
+            '[{"date":[2026,12,30],"title":"x","includesLunch":true}]',
+            '[{"date":[2026,12,30],"title":" \\t "}]',
+            '[{"date":[2026,2,30],"title":"x"}]',
+            '[{"date":[2026,12,30],"title":"x"},{"date":[2026,12,23],"title":"y"}]',
+        ):
+            with self.subTest(content=content):
+                events.write_text(content, encoding="utf-8")
+                result = subprocess.run([
+                    "python3", str(REPOSITORY / "scripts" / "db_validate.py"), snapshot,
+                    str(self.root / "db"),
+                ], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+
     def test_malformed_or_symlinked_metadata_is_rejected(self):
         backups = self.root / "backups"
         backups.mkdir()

@@ -36,7 +36,7 @@
 		-Server
 	}
 
-	@admin path /api/crawl /api/crawl/* /api/upload /api/upload/* /api/slack/notify /api/slack/notify/* /api/menu/manual /api/menu/manual/*
+	@admin path /api/crawl /api/crawl/* /api/upload /api/upload/* /api/slack/notify /api/slack/notify/* /api/menu/manual /api/menu/manual/* /api/events/*
 	respond @admin 404
 
 	@assets path /assets/*

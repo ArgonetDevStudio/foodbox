@@ -42,7 +42,7 @@ func TestHealthReturnsUnavailableWhenRepositoryIsNotWritable(t *testing.T) {
 	notifications := service.NewNotificationService(nil, nil, service.NotificationConfig{})
 	handler, err := httpapi.NewHandler(httpapi.Config{
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}, menus, notifications)
+	}, menus, service.NewEventService(nil), notifications)
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestStandbyHealthIsReadyOnlyWhileLockIsContended(t *testing.T) {
 			notifications := service.NewNotificationService(nil, nil, service.NotificationConfig{})
 			handler, err := httpapi.NewHandler(httpapi.Config{
 				Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-			}, menus, notifications)
+			}, menus, service.NewEventService(nil), notifications)
 			if err != nil {
 				t.Fatalf("NewHandler: %v", err)
 			}

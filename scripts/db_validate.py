@@ -69,6 +69,28 @@ def validate_metadata(path):
         raise RuntimeError("metadata shape is invalid")
 
 
+def validate_events(path):
+    with open(path, encoding="utf-8") as events_file:
+        content = events_file.read()
+    if not content.strip():
+        return
+    events = json.loads(content)
+    if not isinstance(events, list):
+        raise RuntimeError("events root is not an array")
+    previous = None
+    for event in events:
+        if not isinstance(event, dict) or set(event) != {"date", "title"} or \
+                not isinstance(event["title"], str) or not event["title"].strip():
+            raise RuntimeError("event record shape is invalid")
+        date = event["date"]
+        if not isinstance(date, list) or len(date) != 3 or any(type(value) is not int for value in date):
+            raise RuntimeError("event date shape is invalid")
+        parsed = datetime.date(*date)
+        if previous is not None and parsed <= previous:
+            raise RuntimeError("event dates must be unique and oldest first")
+        previous = parsed
+
+
 def validate(snapshot, current, exact=False):
     with open(os.path.join(snapshot, "manifest.json"), encoding="utf-8") as source:
         manifest = json.load(source)
@@ -109,7 +131,7 @@ def validate(snapshot, current, exact=False):
             raise RuntimeError(f"snapshot data differs from manifest: {name}")
 
     live = {}
-    transient_prefixes = (".db.json.tmp-", ".metadata.json.tmp-", ".foodbox-writable-check-")
+    transient_prefixes = (".db.json.tmp-", ".metadata.json.tmp-", ".events.json.tmp-", ".foodbox-writable-check-")
     transient_found = False
     for entry in os.scandir(current):
         if not safe_filename(entry.name):
@@ -123,22 +145,26 @@ def validate(snapshot, current, exact=False):
             transient_found = True
             continue
         live[entry.name] = entry.path
-    allowed = set(expected) | {"metadata.json"}
+    allowed = set(expected) | {"metadata.json", "events.json"}
     if set(live) - allowed or set(expected) - set(live):
         raise RuntimeError("live database file set is invalid")
 
     for name, item in expected.items():
-        if name not in {"db.json", "metadata.json"} and digest(live[name]) != item["sha256"]:
+        if name not in {"db.json", "metadata.json", "events.json"} and digest(live[name]) != item["sha256"]:
             raise RuntimeError(f"persistent database file changed: {name}")
     snapshot_rows = load_database(snapshot_files["db.json"])
     if "metadata.json" in snapshot_files:
         validate_metadata(snapshot_files["metadata.json"])
+    if "events.json" in snapshot_files:
+        validate_events(snapshot_files["events.json"])
     current_rows = load_database(live["db.json"])
     if any(current_rows.get(date) != row for date, row in snapshot_rows.items()):
         raise RuntimeError("preserved menu record changed or disappeared")
 
     if "metadata.json" in live:
         validate_metadata(live["metadata.json"])
+    if "events.json" in live:
+        validate_events(live["events.json"])
     if exact:
         if transient_found:
             raise RuntimeError("live database contains transient files")

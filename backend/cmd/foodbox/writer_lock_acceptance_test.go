@@ -149,6 +149,8 @@ func TestTwoProcessesShareOneWriterAndStandbyPromotesAfterCrash(t *testing.T) {
 		{"/api/crawl", ""},
 		{"/api/slack/notify", ""},
 		{"/api/menu/manual", `{"date":"2030-01-02","menus":["a","b","c"]}`},
+		{"/api/events/save", `{"date":"2030-01-02","title":"Standby Event"}`},
+		{"/api/events/delete", `{"date":"2030-01-02"}`},
 	} {
 		status, body := standby.post(t, route.path, adminToken, route.body)
 		if status != http.StatusServiceUnavailable || !strings.Contains(body, `"errorCode":"WRITER_STANDBY"`) ||
@@ -161,7 +163,7 @@ func TestTwoProcessesShareOneWriterAndStandbyPromotesAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if name := entry.Name(); name != "db.json" && name != ".writer.lock" && name != "metadata.json" {
+		if name := entry.Name(); name != "db.json" && name != ".writer.lock" && name != "metadata.json" && name != "events.json" {
 			t.Fatalf("unexpected database directory entry %q", name)
 		}
 	}

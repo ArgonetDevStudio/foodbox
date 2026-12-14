@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-TRANSIENT_PREFIXES = (".db.json.tmp-", ".metadata.json.tmp-", ".foodbox-writable-check-")
+TRANSIENT_PREFIXES = (".db.json.tmp-", ".metadata.json.tmp-", ".events.json.tmp-", ".foodbox-writable-check-")
 # The application's flock target. It holds no data and is never snapshotted or
 # replaced, because replacing it would split the single-writer election.
 WRITER_LOCK = ".writer.lock"

@@ -126,7 +126,7 @@ variables only; secret values are intentionally omitted.
 | `SLACK_USERNAME` | No | Display name used by the Slack message |
 | `ADMIN_TOKEN` | No | Internal management API credential; an empty value disables those routes |
 | `SERVER_PORT` | No | Application listen port |
-| `DB_FILE_DIR` | No | Directory containing `db.json` and `metadata.json` |
+| `DB_FILE_DIR` | No | Directory containing `db.json`, `metadata.json`, and `events.json` |
 | `STATIC_DIR` | No | Compiled Svelte asset directory |
 | `TZ` | No | Runtime timezone; production scheduling uses Seoul time |
 
@@ -145,6 +145,7 @@ Public routes:
 | `GET` | `/healthz` | Verify that the file store is readable and writable; `data.version` is the build's commit SHA (`dev` unless built with `--build-arg FOODBOX_VERSION=<sha>`) |
 | `GET` | `/api/menu` | Return all menus, newest first |
 | `GET` | `/api/menu/today` | Return today's menu |
+| `GET` | `/api/events` | Return all company events, oldest first |
 
 Management routes implemented by the application:
 
@@ -154,6 +155,8 @@ Management routes implemented by the application:
 | `POST` | `/api/upload` | Parse one multipart `file` upload, limited to 10 MB |
 | `POST` | `/api/menu/manual` | Validate and upsert one menu from an ISO date and ordered menu list |
 | `POST` | `/api/slack/notify` | Send today's notification immediately |
+| `POST` | `/api/events/save` | Upsert one company event `{date,title}` by date |
+| `POST` | `/api/events/delete` | Delete the company event on `{date}`; `404 EVENT_NOT_FOUND` if absent |
 
 Management routes require `ADMIN_TOKEN` through a bearer authorization header
 or `X-Admin-Token`. Production Caddy returns 404 for them before requests reach
@@ -191,10 +194,32 @@ three non-empty strings. Repeating a date replaces only that date; existing
 dates remain unchanged.
 
 Each menu object is `{date,menus,isValid,lunchPlan}`. `lunchPlan` is always
-present: on a valid Wednesday menu it is the Slack replacement text
-(`데니스델리 🥗`, or `외식 🍽` on the month's last Wednesday), otherwise `null`.
-The calendar shows it in place of `menus`. The rule lives only in
-`domain.LunchPlan`, which the Slack notifier also uses.
+present and is `null` for invalid menus. Otherwise it is the title of that
+date's company event on any weekday; on other Wednesdays it is `외식 🍽` on the
+month's eating-out Wednesday and `데니스델리 🥗` on the rest; otherwise `null`.
+The eating-out Wednesday is the month's last Wednesday, moved back one week at a
+time while that Wednesday has an event or an invalid (holiday) menu record; a
+Wednesday without a menu record does not move it. If every Wednesday is taken,
+the month has no eating out. The calendar shows `lunchPlan` in place of
+`menus`. The rule lives only in `domain.LunchPlan`, which the Slack notifier
+also uses.
+
+Company events are `{date,title}` with at most one event per date; saving a
+date again replaces its event. Every event takes the place of lunch. Register
+one like a manual menu (inside the writer slot in production; a standby answers
+`503 WRITER_STANDBY`):
+
+```bash
+curl --fail --request POST http://127.0.0.1:8080/api/events/save \
+  --header "Authorization: Bearer $ADMIN_TOKEN" \
+  --header 'Content-Type: application/json' \
+  --data '{"date":"2026-12-30","title":"December Table"}'
+```
+
+The response data is `{"date":"2026-12-30","title":"December Table"}`. The
+title is trimmed and must be 1 to 100 characters without control characters;
+request bodies are limited to 4 KiB. `/api/events/delete` takes
+`{"date":"2026-12-30"}` and returns `true`.
 
 Responses use the `{status,error,data}` envelope and the menu fields consumed by
 the frontend. Error responses use the corresponding HTTP status. The
@@ -221,7 +246,13 @@ All state-changing management routes require `POST`.
   daily notification cannot overlap; a 09:00 tick during refresh is queued and
   sent after refresh completes.
 - Slack text starts with `<YYYY-MM-DD 요일> 아르고넷 점심 메뉴` followed by one
-  `• ` bullet per menu item (or the Wednesday `lunchPlan`).
+  `• ` bullet per menu item (or the single `lunchPlan` bullet).
+- On a weekday with a company event, Slack sends the event title as the single
+  bullet even when today's menu is missing or invalid, without crawling. The
+  API differs deliberately: an invalid menu keeps `lunchPlan: null`, which the
+  deployment API checks require.
+- `events.json` stores company events as `{date:[year,month,day],title}`,
+  oldest first, with the same atomic writes and writer-only rule.
 
 ## CI/CD
 

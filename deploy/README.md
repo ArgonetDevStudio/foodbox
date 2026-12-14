@@ -207,8 +207,10 @@ The detached operation reports these final results:
   checks. It must be fast and must not call Slack, Clova, or the menu vendor.
   Its `data.version` is the release commit SHA, so during an overlapping
   cutover each response shows which slot's release served it.
-- `/api/crawl`, `/api/upload`, `/api/menu/manual`, and `/api/slack/notify` are intentionally returned
-  as 404 at the public edge. Run equivalent administrative operations from the
+- `/api/crawl`, `/api/upload`, `/api/menu/manual`, `/api/slack/notify`,
+  `/api/events/save`, and `/api/events/delete` (all of `/api/events/*`) are
+  intentionally returned as 404 at the public edge; `GET /api/events` stays
+  public. Run equivalent administrative operations from the
   server or add application-level authentication before exposing them.
 - Request bodies are limited to the configured 10 MB upload limit.
 - Vite assets under `/assets/` are cached for one year because their names are

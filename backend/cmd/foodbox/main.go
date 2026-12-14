@@ -59,7 +59,7 @@ func run(logger *slog.Logger) error {
 	writerLock := writerlock.New(cfg.DBFileDir)
 	defer runtime.KeepAlive(writerLock)
 	role := &writerlock.Role{}
-	menus, notifications, err := buildServices(cfg, logger, role)
+	menus, events, notifications, err := buildServices(cfg, logger, role)
 	if err != nil {
 		return err
 	}
@@ -69,7 +69,7 @@ func run(logger *slog.Logger) error {
 		StaticDir:  cfg.StaticDir,
 		Location:   cfg.Location,
 		Logger:     logger,
-	}, menus, notifications)
+	}, menus, events, notifications)
 	if err != nil {
 		return fmt.Errorf("build HTTP handler: %w", err)
 	}
@@ -160,26 +160,30 @@ func buildServices(
 	cfg *config.Config,
 	logger *slog.Logger,
 	role *writerlock.Role,
-) (*service.MenuService, *service.NotificationService, error) {
+) (*service.MenuService, *service.EventService, *service.NotificationService, error) {
 	repository, err := store.NewFileStore(cfg.DBFileDir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open menu store: %w", err)
+		return nil, nil, nil, fmt.Errorf("open menu store: %w", err)
 	}
 	hashes, err := store.NewHashStore(cfg.DBFileDir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open image hash store: %w", err)
+		return nil, nil, nil, fmt.Errorf("open image hash store: %w", err)
+	}
+	eventStore, err := store.NewEventStore(cfg.DBFileDir)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("open event store: %w", err)
 	}
 	crawlClient, err := crawler.NewClient(crawler.MenuPageURL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("build crawler client: %w", err)
+		return nil, nil, nil, fmt.Errorf("build crawler client: %w", err)
 	}
 	clovaClient, err := clova.NewClient(cfg.ClovaURL, cfg.ClovaSecret.Value())
 	if err != nil {
-		return nil, nil, fmt.Errorf("build Clova client: %w", err)
+		return nil, nil, nil, fmt.Errorf("build Clova client: %w", err)
 	}
 	slackClient, err := slack.NewClient(cfg.SlackURL, cfg.SlackToken.Value())
 	if err != nil {
-		return nil, nil, fmt.Errorf("build Slack client: %w", err)
+		return nil, nil, nil, fmt.Errorf("build Slack client: %w", err)
 	}
 
 	menus := service.NewMenuService(
@@ -197,6 +201,8 @@ func buildServices(
 		}),
 	)
 
+	events := service.NewEventService(eventStore, service.WithEventWriterCheck(role.IsWriter))
+
 	notifications := service.NewNotificationService(
 		menus,
 		slackAdapter{client: slackClient},
@@ -210,6 +216,7 @@ func buildServices(
 		}),
 		service.WithNotificationLogger(logger),
 		service.WithNotificationWriterCheck(role.IsWriter),
+		service.WithNotificationCalendar(menus, events),
 	)
-	return menus, notifications, nil
+	return menus, events, notifications, nil
 }
