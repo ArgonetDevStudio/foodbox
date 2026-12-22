@@ -217,7 +217,7 @@ func TestLegacyMigrationAcceptanceLifecycle(t *testing.T) {
 	response = acceptanceRequest(t, application.URL, http.MethodPost, "/api/slack/notify", acceptanceAdminToken)
 	acceptanceAssertResponse(t, response, http.StatusOK, `{"status":200,"error":null,"data":true}`+"\n")
 	slackRequest := acceptanceReceive(t, slackRequests, "Slack request")
-	wantSlackBody := []byte(`{"channel":"#lunch","username":"점심봇","text":"\u003c2026-12-17 목요일\u003e 아르고넷 점심 메뉴\n• 미역국\n• 제육볶음\n• 도토리묵/양념장\n• 도라지초무침\n• 맛살볶음\n• 오복지무침\n• 꼬마김치","icon_emoji":":bento:"}`)
+	wantSlackBody := []byte(`{"channel":"#lunch","username":"점심봇","text":"12월 17일 목요일\n• 미역국\n• 제육볶음\n• 도토리묵/양념장\n• 도라지초무침\n• 맛살볶음\n• 오복지무침\n• 꼬마김치","icon_emoji":":bento:"}`)
 	if slackRequest.Method != http.MethodPost || slackRequest.Path != "/services/T000/B000/acceptance-secret" ||
 		slackRequest.ContentType != "application/json" || !bytes.Equal(slackRequest.Body, wantSlackBody) {
 		t.Fatalf("unexpected Slack request: method=%s path=%s content-type=%s\ngot:  %s\nwant: %s", slackRequest.Method, slackRequest.Path, slackRequest.ContentType, slackRequest.Body, wantSlackBody)

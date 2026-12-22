@@ -245,10 +245,13 @@ All state-changing management routes require `POST`.
 - Slack notification runs once daily at 09:00 Seoul time. Startup refresh and
   daily notification cannot overlap; a 09:00 tick during refresh is queued and
   sent after refresh completes.
-- Slack text starts with `<YYYY-MM-DD 요일> 아르고넷 점심 메뉴` followed by one
-  `• ` bullet per menu item (or the single `lunchPlan` bullet).
+- Slack text starts with an unpadded `M월 D일 요일` date header (for example
+  `1월 5일 월요일`) followed by one `• ` bullet per menu item, or by the single
+  `lunchPlan` line without a bullet. Item text escapes `&`, `<`, and `>` as
+  `&amp;`, `&lt;`, and `&gt;` in Slack text only; stored data and the API keep
+  the raw text.
 - On a weekday with a company event, Slack sends the event title as the single
-  bullet even when today's menu is missing or invalid, without crawling. The
+  line even when today's menu is missing or invalid, without crawling. The
   API differs deliberately: an invalid menu keeps `lunchPlan: null`, which the
   deployment API checks require.
 - `events.json` stores company events as `{date:[year,month,day],title}`,

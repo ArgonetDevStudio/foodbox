@@ -231,10 +231,15 @@ func (s *NotificationService) send(
 	return NotificationResult{Status: NotificationSent, Message: message}, nil
 }
 
+var slackTextEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
 func createSlackText(date domain.LocalDate, menus []string) string {
-	bullets := make([]string, len(menus))
+	lines := make([]string, len(menus))
 	for i, menu := range menus {
-		bullets[i] = "• " + menu
+		lines[i] = slackTextEscaper.Replace(menu)
+		if len(menus) > 1 {
+			lines[i] = "• " + lines[i]
+		}
 	}
-	return fmt.Sprintf("<%s %s> 아르고넷 점심 메뉴\n%s", formatDate(date), koreanWeekday(date), strings.Join(bullets, "\n"))
+	return fmt.Sprintf("%d월 %d일 %s\n%s", date.Month, date.Day, koreanWeekday(date), strings.Join(lines, "\n"))
 }

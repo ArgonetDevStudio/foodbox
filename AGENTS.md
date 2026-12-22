@@ -48,8 +48,8 @@ Treat externally visible API, persistence, OCR, and Slack behavior as stable.
   are `[]`, never `null`.
 - New menus are valid only with at least three items.
 - Slack channel, username, `:bento:` icon, Korean weekday, the
-  `아르고넷 점심 메뉴` header, bullets, whitespace, and full message bytes are
-  contract-tested.
+  `M월 D일 요일` date header, bullets (none for a single item), `&`/`<`/`>`
+  escaping of item text, whitespace, and full message bytes are contract-tested.
 - Notifications run at 09:00 Asia/Seoul. Preserve weekend/invalid skips,
   `데니스델리 🥗` on other Wednesdays, and `외식 🍽` on the month's last
   Wednesday, moved back a week at a time while that Wednesday has a company

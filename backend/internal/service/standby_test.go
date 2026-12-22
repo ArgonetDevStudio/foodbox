@@ -274,7 +274,7 @@ func TestNotificationLogsOutcomesWithoutChangingMessages(t *testing.T) {
 			if test.reason != "" && entries[0]["reason"] != test.reason {
 				t.Fatalf("reason = %v, want %s", entries[0]["reason"], test.reason)
 			}
-			if test.name == "sent" && (len(sender.messages) != 1 || sender.messages[0].Text != "<2026-07-27 월요일> 아르고넷 점심 메뉴\n• a\n• b\n• c") {
+			if test.name == "sent" && (len(sender.messages) != 1 || sender.messages[0].Text != "7월 27일 월요일\n• a\n• b\n• c") {
 				t.Fatalf("sent messages = %#v", sender.messages)
 			}
 		})

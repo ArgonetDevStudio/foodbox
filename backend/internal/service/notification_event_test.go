@@ -65,7 +65,7 @@ func assertSingleSlackText(t *testing.T, result NotificationResult, err error, s
 
 func TestNotifyEatingOutMovesBeforeDecemberTable(t *testing.T) {
 	result, sender, _, err := notifyWithCalendar(t, legacyDate(2026, 12, 23), validMenu, noStoredMenus, decemberTableEvents)
-	assertSingleSlackText(t, result, err, sender, "<2026-12-23 수요일> 아르고넷 점심 메뉴\n• 외식 🍽")
+	assertSingleSlackText(t, result, err, sender, "12월 23일 수요일\n외식 🍽")
 }
 
 func TestNotifyEventDaySendsEventTitle(t *testing.T) {
@@ -85,7 +85,7 @@ func TestNotifyEventDaySendsEventTitle(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			result, sender, providerCalls, err := notifyWithCalendar(t, legacyDate(2026, 12, 30), test.menu, noStoredMenus, decemberTableEvents)
-			assertSingleSlackText(t, result, err, sender, "<2026-12-30 수요일> 아르고넷 점심 메뉴\n• December Table")
+			assertSingleSlackText(t, result, err, sender, "12월 30일 수요일\nDecember Table")
 			if providerCalls != 0 {
 				t.Fatalf("menu provider calls = %d, want 0 on an event day", providerCalls)
 			}
@@ -98,7 +98,20 @@ func TestNotifyEventOnOtherWeekdaySendsEventTitle(t *testing.T) {
 		return []domain.Event{{Date: legacyDate(2026, 12, 31), Title: "Closing Lunch"}}, nil
 	}
 	result, sender, _, err := notifyWithCalendar(t, legacyDate(2026, 12, 31), validMenu, noStoredMenus, events)
-	assertSingleSlackText(t, result, err, sender, "<2026-12-31 목요일> 아르고넷 점심 메뉴\n• Closing Lunch")
+	assertSingleSlackText(t, result, err, sender, "12월 31일 목요일\nClosing Lunch")
+}
+
+func TestNotifyEventTitleIsEscapedOnlyInSlackText(t *testing.T) {
+	const title = "<!channel> A & B"
+	events := func(context.Context) ([]domain.Event, error) {
+		return []domain.Event{{Date: legacyDate(2027, 1, 5), Title: title}}, nil
+	}
+	result, sender, _, err := notifyWithCalendar(t, legacyDate(2027, 1, 5), validMenu, noStoredMenus, events)
+	assertSingleSlackText(t, result, err, sender, "1월 5일 화요일\n&lt;!channel&gt; A &amp; B")
+	calendar := domain.NewLunchCalendar(nil, []domain.Event{{Date: legacyDate(2027, 1, 5), Title: title}})
+	if plan, ok := domain.LunchPlan(legacyDate(2027, 1, 5), true, calendar); !ok || plan != title {
+		t.Fatalf("LunchPlan() = %q, %v, want unescaped %q", plan, ok, title)
+	}
 }
 
 func TestNotifyEventOnWeekendIsSkipped(t *testing.T) {
@@ -120,7 +133,7 @@ func TestNotifyHolidayOnLastWednesdayMovesEatingOut(t *testing.T) {
 	}
 	noEvents := func(context.Context) ([]domain.Event, error) { return []domain.Event{}, nil }
 	result, sender, _, err := notifyWithCalendar(t, legacyDate(2026, 12, 23), validMenu, menus, noEvents)
-	assertSingleSlackText(t, result, err, sender, "<2026-12-23 수요일> 아르고넷 점심 메뉴\n• 외식 🍽")
+	assertSingleSlackText(t, result, err, sender, "12월 23일 수요일\n외식 🍽")
 }
 
 func TestNotifyCalendarLoadFailureSendsNothing(t *testing.T) {
