@@ -68,11 +68,17 @@ func TestNotifyEatingOutMovesBeforeDecemberTable(t *testing.T) {
 	assertSingleSlackText(t, result, err, sender, "12월 23일 수요일\n외식 🍽")
 }
 
-func TestNotifyEventDaySendsEventTitle(t *testing.T) {
+func TestNotifyEventDaySendsNothing(t *testing.T) {
+	dates := []struct {
+		date  domain.LocalDate
+		title string
+	}{
+		{date: legacyDate(2026, 12, 30), title: "December Table"},
+		{date: legacyDate(2026, 12, 31), title: "휴무"},
+	}
 	tests := []struct {
-		name          string
-		menu          func(context.Context, domain.LocalDate) (domain.Menu, error)
-		providerCalls int
+		name string
+		menu func(context.Context, domain.LocalDate) (domain.Menu, error)
 	}{
 		{name: "valid menu", menu: validMenu},
 		{name: "missing menu", menu: func(context.Context, domain.LocalDate) (domain.Menu, error) {
@@ -82,35 +88,21 @@ func TestNotifyEventDaySendsEventTitle(t *testing.T) {
 			return domain.NewMenu(date, []string{"holiday"}), nil
 		}},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			result, sender, providerCalls, err := notifyWithCalendar(t, legacyDate(2026, 12, 30), test.menu, noStoredMenus, decemberTableEvents)
-			assertSingleSlackText(t, result, err, sender, "12월 30일 수요일\nDecember Table")
-			if providerCalls != 0 {
-				t.Fatalf("menu provider calls = %d, want 0 on an event day", providerCalls)
-			}
-		})
-	}
-}
-
-func TestNotifyEventOnOtherWeekdaySendsEventTitle(t *testing.T) {
-	events := func(context.Context) ([]domain.Event, error) {
-		return []domain.Event{{Date: legacyDate(2026, 12, 31), Title: "Closing Lunch"}}, nil
-	}
-	result, sender, _, err := notifyWithCalendar(t, legacyDate(2026, 12, 31), validMenu, noStoredMenus, events)
-	assertSingleSlackText(t, result, err, sender, "12월 31일 목요일\nClosing Lunch")
-}
-
-func TestNotifyEventTitleIsEscapedOnlyInSlackText(t *testing.T) {
-	const title = "<!channel> A & B"
-	events := func(context.Context) ([]domain.Event, error) {
-		return []domain.Event{{Date: legacyDate(2027, 1, 5), Title: title}}, nil
-	}
-	result, sender, _, err := notifyWithCalendar(t, legacyDate(2027, 1, 5), validMenu, noStoredMenus, events)
-	assertSingleSlackText(t, result, err, sender, "1월 5일 화요일\n&lt;!channel&gt; A &amp; B")
-	calendar := domain.NewLunchCalendar(nil, []domain.Event{{Date: legacyDate(2027, 1, 5), Title: title}})
-	if plan, ok := domain.LunchPlan(legacyDate(2027, 1, 5), true, calendar); !ok || plan != title {
-		t.Fatalf("LunchPlan() = %q, %v, want unescaped %q", plan, ok, title)
+	for _, day := range dates {
+		events := func(context.Context) ([]domain.Event, error) {
+			return []domain.Event{{Date: day.date, Title: day.title}}, nil
+		}
+		for _, test := range tests {
+			t.Run(day.title+"/"+test.name, func(t *testing.T) {
+				result, sender, providerCalls, err := notifyWithCalendar(t, day.date, test.menu, noStoredMenus, events)
+				if err != nil || result != (NotificationResult{Status: NotificationSkippedEvent}) || len(sender.messages) != 0 {
+					t.Fatalf("result = %+v, err = %v, messages = %+v", result, err, sender.messages)
+				}
+				if providerCalls != 0 {
+					t.Fatalf("menu provider calls = %d, want 0 on an event day", providerCalls)
+				}
+			})
+		}
 	}
 }
 

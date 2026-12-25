@@ -56,8 +56,8 @@ Treat externally visible API, persistence, OCR, and Slack behavior as stable.
   event or a stored invalid (holiday) menu.
 - Company events (`events.json`, one per date; public `GET /api/events`, admin
   `POST /api/events/save` and `/api/events/delete`) are lunch events: the plan
-  is the event title, and a weekday event sends its title even when the menu is
-  missing or invalid. If events or menus cannot be loaded, send nothing.
+  is the event title, and Slack sends nothing on an event date, whatever the
+  title or menu state. If events or menus cannot be loaded, send nothing.
 - Menu API objects always include `lunchPlan` (string or `null`) from
   `domain.LunchPlan`, the single rule shared with Slack; invalid menus keep
   `null`.

@@ -57,6 +57,7 @@ const (
 	NotificationDryRun         NotificationStatus = "dry_run"
 	NotificationSkippedWeekend NotificationStatus = "skipped_weekend"
 	NotificationSkippedInvalid NotificationStatus = "skipped_invalid"
+	NotificationSkippedEvent   NotificationStatus = "skipped_event"
 )
 
 type NotificationResult struct {
@@ -105,8 +106,8 @@ func WithNotificationWriterCheck(isWriter func() bool) NotificationOption {
 }
 
 // WithNotificationCalendar applies company events and stored holiday menus to
-// the lunch plan. On a weekday with an event, the event title is sent even
-// when today's menu is missing or invalid.
+// the lunch plan. Nothing is sent on a date with an event, whatever the state
+// of today's menu.
 func WithNotificationCalendar(menus MenuLister, events EventLister) NotificationOption {
 	return func(service *NotificationService) {
 		service.allMenus = menus
@@ -176,8 +177,8 @@ func (s *NotificationService) notify(ctx context.Context, options NotifyOptions)
 		events = loaded
 	}
 	calendar := domain.NewLunchCalendar(nil, events)
-	if title, ok := calendar.EventTitle(today); ok {
-		return s.send(ctx, options, today, []string{title})
+	if _, ok := calendar.EventTitle(today); ok {
+		return NotificationResult{Status: NotificationSkippedEvent}, nil
 	}
 
 	if s.menus == nil {

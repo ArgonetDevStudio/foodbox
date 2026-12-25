@@ -244,6 +244,7 @@ func TestNotificationLogsOutcomesWithoutChangingMessages(t *testing.T) {
 		name    string
 		date    func() domain.LocalDate
 		menu    domain.Menu
+		events  EventLister
 		sendErr error
 		message string
 		reason  string
@@ -251,6 +252,7 @@ func TestNotificationLogsOutcomesWithoutChangingMessages(t *testing.T) {
 		{name: "sent", date: fixedDate(2026, 7, 27), menu: domain.NewMenu(domain.LocalDate{Year: 2026, Month: 7, Day: 27}, []string{"a", "b", "c"}), message: "slack notification sent"},
 		{name: "weekend", date: fixedDate(2026, 7, 25), message: "slack notification skipped", reason: "skipped_weekend"},
 		{name: "invalid", date: fixedDate(2026, 7, 27), menu: domain.NewMenu(domain.LocalDate{Year: 2026, Month: 7, Day: 27}, []string{"a"}), message: "slack notification skipped", reason: "skipped_invalid"},
+		{name: "event", date: fixedDate(2026, 12, 30), events: eventListerFunc(decemberTableEvents), message: "slack notification skipped", reason: "skipped_event"},
 		{name: "failed", date: fixedDate(2026, 7, 27), menu: domain.NewMenu(domain.LocalDate{Year: 2026, Month: 7, Day: 27}, []string{"a", "b", "c"}), sendErr: errors.New("slack down"), message: "slack notification failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -261,6 +263,7 @@ func TestNotificationLogsOutcomesWithoutChangingMessages(t *testing.T) {
 				sender,
 				NotificationConfig{Channel: "#lunch", Username: "bot"},
 				WithNotificationDateClock(test.date),
+				WithNotificationCalendar(nil, test.events),
 				WithNotificationLogger(slog.New(slog.NewJSONHandler(&output, nil))),
 			)
 			_ = service.NotifyToday(context.Background())

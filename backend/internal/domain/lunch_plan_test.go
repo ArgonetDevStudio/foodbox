@@ -90,6 +90,11 @@ func TestLunchPlanWithEventsAndHolidays(t *testing.T) {
 			want:   map[int]string{29: "", 30: EatingOutLunchPlan, 31: "Closing Lunch"},
 		},
 		{
+			name:   "event title is returned unescaped",
+			events: []Event{companyEvent(31, "<!channel> A & B")},
+			want:   map[int]string{31: "<!channel> A & B"},
+		},
+		{
 			name:  "holiday on last Wednesday moves eating out back one week",
 			menus: []Menu{holiday(30)},
 			want:  map[int]string{16: DenisDeliLunchPlan, 23: EatingOutLunchPlan},

@@ -154,7 +154,7 @@ Management routes implemented by the application:
 | `POST` | `/api/crawl` | Download, parse, and persist the current menu PDF |
 | `POST` | `/api/upload` | Parse one multipart `file` upload, limited to 10 MB |
 | `POST` | `/api/menu/manual` | Validate and upsert one menu from an ISO date and ordered menu list |
-| `POST` | `/api/slack/notify` | Send today's notification immediately |
+| `POST` | `/api/slack/notify` | Send today's notification immediately, with the same skips as the daily run |
 | `POST` | `/api/events/save` | Upsert one company event `{date,title}` by date |
 | `POST` | `/api/events/delete` | Delete the company event on `{date}`; `404 EVENT_NOT_FOUND` if absent |
 
@@ -250,10 +250,10 @@ All state-changing management routes require `POST`.
   `lunchPlan` line without a bullet. Item text escapes `&`, `<`, and `>` as
   `&amp;`, `&lt;`, and `&gt;` in Slack text only; stored data and the API keep
   the raw text.
-- On a weekday with a company event, Slack sends the event title as the single
-  line even when today's menu is missing or invalid, without crawling. The
-  API differs deliberately: an invalid menu keeps `lunchPlan: null`, which the
-  deployment API checks require.
+- On a date with a company event, Slack sends nothing, whatever the event title
+  and even when today's menu is missing or invalid, without crawling. The API
+  still returns the event title as `lunchPlan` for a valid menu; an invalid
+  menu keeps `lunchPlan: null`, which the deployment API checks require.
 - `events.json` stores company events as `{date:[year,month,day],title}`,
   oldest first, with the same atomic writes and writer-only rule.
 
